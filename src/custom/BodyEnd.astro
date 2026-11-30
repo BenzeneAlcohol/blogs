@@ -1,0 +1,69 @@
+---
+// Rendered right before </body> on every page. Add your own scripts
+// or widgets here. This file is yours: AstroPaper never changes it
+// after release.
+---
+
+<script>
+  // Turns ```mermaid code blocks into diagrams.
+  // The mermaid library is only downloaded on pages that actually contain a diagram,
+  // and diagrams are redrawn when the reader switches between light and dark mode.
+  type Diagram = { container: HTMLElement; source: string };
+  let diagrams: Diagram[] = [];
+  let renderCount = 0;
+
+  function findDiagrams() {
+    diagrams = [];
+    const blocks = document.querySelectorAll<HTMLElement>(
+      "pre > code.language-mermaid"
+    );
+    blocks.forEach(code => {
+      const container = document.createElement("div");
+      container.className = "mermaid-diagram";
+      diagrams.push({ container, source: code.textContent ?? "" });
+      code.parentElement?.replaceWith(container);
+    });
+  }
+
+  async function drawDiagrams() {
+    if (diagrams.length === 0) return;
+    const { default: mermaid } = await import("mermaid");
+    const dark = document.documentElement.dataset.theme === "dark";
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: "strict",
+      theme: dark ? "dark" : "default",
+    });
+    for (const diagram of diagrams) {
+      renderCount = renderCount + 1;
+      const { svg } = await mermaid.render(
+        "mermaid-" + renderCount,
+        diagram.source
+      );
+      diagram.container.innerHTML = svg;
+    }
+  }
+
+  document.addEventListener("astro:page-load", () => {
+    findDiagrams();
+    drawDiagrams();
+  });
+
+  new MutationObserver(drawDiagrams).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme"],
+  });
+</script>
+
+<style is:global>
+  .mermaid-diagram {
+    margin: 1.5rem 0;
+    overflow-x: auto;
+    display: flex;
+    justify-content: center;
+  }
+  .mermaid-diagram svg {
+    max-width: 100%;
+    height: auto;
+  }
+</style>

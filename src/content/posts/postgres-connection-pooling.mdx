@@ -1,0 +1,351 @@
+---
+title: 'Five connections beat three thousand: Postgres connection pooling, measured'
+description: >-
+  Pool vs. no pool, how big the pool should be, and the 50 ms API call that
+  quietly eats your pool. Measured with plain Java, HikariCP and Postgres.
+pubDatetime: 2026-11-19T09:00:00.000Z
+series: Production failures, measured
+seriesPart: 1
+tags:
+  - postgres
+  - connection-pooling
+  - java
+  - performance
+featured: false
+draft: false
+---
+If you have ever written code for any production env connected to a database, you know you have borrow a connection from a "pool". It made me wonder, why is there a pool? Why don't I just start a new connection every time I need to make a request? Or even better, just start a connection when server starts and use it all the time.
+
+To investigate this and learn about pooling in general, I decided to try recreating things at a smaller scale. In this blog, I'll be going over:
+
+1. What is connection pooling, why it is necessary.
+2. What happens in a single monolith server with and without pool.
+3. What happens in a distributed cluster of servers, how does pooling work there given there is a single master database behind it all anyways.
+
+Before we do that, you must understand that a postgres DB (everything written here is in context of a postgres DB) can only have a fixed number of connections. You set that in `max_connections` in the `postgresql.conf`. By default, it is limited to 100. This means at any given point in time, you cannot have more than `max_connections` to the DB. This includes all the connections the application makes, and the connections a user can make to access the DB directly.&#x20;
+
+The higher the number of connections, the more time it takes to process individual queries as well. Each connection consumes its own amount of RAM (however small it might be), and hence more connections = more memory consumption. So ideally, you need to try keeping this to a bare minimum **where it doesn't impact the speed required to make basic queries.**
+
+The sweet spot, according to postgres themselves is `(CPU cores * 2)`. Anything more than this and the performance dips. With this in mind, let us start. I will be explaining the actual practical observations throughout each section. Every number comes from an actual run.
+
+## What is a pool?
+
+Imagine a pool to be a dispatcher. It dispatches already started connections to the processes requesting connections. This makes things simpler because for any new request, there is more time spent in starting the connection than making the query itself. This matters because the time taken for a connection is start is substantially higher than any query. &#x20;
+
+#### Why a connection is expensive
+
+Postgres gives every connection its own operating-system process. Opening a connection means a TCP handshake, a login, and Postgres starting that process. Closing it stops the process again.
+
+The app can't see any of that cost; it just waits. So the count of connections opened comes from Postgres itself, read before and after each test:
+
+```sql
+SELECT sessions FROM pg_stat_database WHERE datname = 'demo';
+```
+
+## The setup
+
+* **Database:** Postgres 17 in Docker, on the same machine. `max_connections` is set to 20, low on purpose so the limit is easy to hit (the default is 100).
+* **Data:** a `products` table with 100,000 rows in 50 categories, and an index on `category`.
+* **App:** Java 21 with the Postgres JDBC driver and HikariCP 6.2.1.
+* **One request:** `SELECT id, name, price FROM products WHERE category = ? ORDER BY price DESC LIMIT 10`, for a random category. (Random category is important because otherwise caching would change the numbers)
+* **Load:** N users (threads) at the same time, each sending 200 requests one after another.
+
+```mermaid
+flowchart LR
+    %% Mermaid draws the last box on top, so "No pool" is defined second
+    subgraph B["Pool of 5"]
+        U2["15 users"] -- "borrow, return" --> H["HikariCP<br/>5 open connections"]
+        H --> P2[("Postgres")]
+    end
+    subgraph A["No pool"]
+        U1["15 users"] -- "open, query, close<br/>on every request" --> P1[("Postgres")]
+    end
+```
+
+The only difference between the two modes is where a request gets its connection:
+
+```java file="Monolith.java"
+static Connection getConnection() throws SQLException {
+    if (pool == null) {
+        // No pool: TCP connect + login + Postgres starts a new process for us. Every time.
+        return DriverManager.getConnection(URL, USER, PASSWORD);
+    } else {
+        // Pool: hand out an already-open connection. If all 5 are busy, wait for one.
+        return pool.getConnection();
+    }
+}
+```
+
+Every request ends with `conn.close()`. Without a pool, that really closes the connection. With a pool, it hands the connection back for the next request.
+
+## Pool vs. no pool - the numbers
+
+To understand the impact, I simulated a request both with a without pooling on a Monolith. A single server that continuously queries for data. The data measured is shown below. This is when 15 users (Hence there would be 15 connections open at any given time) run a SQL query against the DB.&#x20;
+
+15 users × 200 requests = 3,000 reads:
+
+|                                  | No pool | Pool of 5 |
+| -------------------------------- | ------- | --------- |
+| Total time                       | 4.19 s  | 0.76 s    |
+| Requests per second              | 715     | 3,942     |
+| Average request                  | 20.7 ms | 3.3 ms    |
+| Slowest 5% (p95)                 | 32.9 ms | 10.3 ms   |
+| Average time to get a connection | 15.4 ms | 2.1 ms    |
+| Average time running the SELECT  | 5.2 ms  | 1.2 ms    |
+| New connections Postgres opened  | 3,000   | 5         |
+| Failed requests                  | 0       | 0         |
+
+Three things stand out.
+
+* **Most of each request was spent connecting.** 15.4 ms of the 20.7 went to getting a connection, and every request paid it again.
+* **The query itself was 4× slower on a new connection.** It's the same SELECT: 5.2 ms on a fresh connection, 1.2 ms on a pooled one. Each Postgres process keeps its own cache of table details and query plans, and a new process starts with that cache empty. The database CPU was also busy starting and stopping 3,000 processes in about 4 seconds.
+* With a pool, "getting a connection" means waiting your turn. Fifteen users shared 5 connections, so requests sometimes waited for a free one, but that wait (2.1 ms) was much shorter than opening a new connection. Five warm connections did more work than fifteen cold ones.
+
+## Above the connection limit
+
+Now 30 users, with Postgres still limited to 20 connections. This will cause a difference because when 30 users try without a pool at the same time, depending on which query went ahead first, 10 of them wouldn't get a chance at all. The max connections was set to 20, hence when a user who is 21st in that specific run tries, they get an error saying:&#x20;
+
+```text
+FATAL: sorry, too many clients already
+```
+
+|                     | No pool       | Pool of 5 |
+| ------------------- | ------------- | --------- |
+| Successful / failed | 3,665 / 2,335 | 6,000 / 0 |
+| Requests per second | 651           | 4,170     |
+| Average request     | 36.9 ms       | 6.0 ms    |
+
+Without a pool, 39% of requests failed.
+
+With the pool, Postgres never saw more than 5 connections, however many users there were. The extra users waited in line inside the app instead. The pool turned a hard failure into a short wait.
+
+Doubling the users also shows what a pool doesn't do. From 15 to 30 users, throughput barely moved (3,942 → 4,170 requests per second) and the average request roughly doubled (3.3 → 6.0 ms), because twice as many requests now share the same 5 connections. A pool gives you a fixed capacity, and it behaves predictably when demand goes past it.
+
+## How big should the pool be?
+
+If 5 connections are good, are 80 better? This test used 80 users, with `max_connections` raised to 150 so that large pools could connect:
+
+| Pool size | Requests per second | Average SELECT | Average request | Worst request |
+| --------- | ------------------- | -------------- | --------------- | ------------- |
+| 5         | \~3,900             | 1.2 ms         | 16.7 ms         | \~2,700 ms    |
+| 10        | \~5,300             | 1.8 ms         | 13.7 ms         | \~870 ms      |
+| 20        | \~5,800             | 3.3 ms         | 12.5 ms         | \~430 ms      |
+| 40        | \~5,800             | 6.6 ms         | 12.7 ms         | \~250 ms      |
+| 80        | \~6,000             | 11.4 ms        | 11.6 ms         | \~210 ms      |
+
+The machine has 12 CPU cores, shared by Postgres and the Java app.
+
+**Throughput stopped rising at around 20 connections.** From 20 to 80, it stayed at 5,800–6,000 requests per second. A re-run two days later gave the same picture: 5,900–7,100 with 20 connections, and the same range with 80. The database can only work on as many queries at once as it has CPU cores.
+
+**Past that point, the waiting moved into the database.** Look at the SELECT column: the same query on the same data went from 1.2 ms to 11.4 ms. More Postgres processes were competing for the same 12 cores. The user's total request time barely changed (12.5 ms vs. 11.6 ms). Waiting in the app's queue was simply replaced by waiting inside Postgres.
+
+And a bigger pool isn't free. 80 connections did the same work as 20, but:
+
+* Postgres ran 4× as many processes, each using memory.
+* Every query took longer. In a real app that also writes, it would hold its row locks longer.
+* 80 connections came out of a `max_connections` budget that other instances and admin tools also need.
+
+> \[!NOTE] Small pools can be unfair
+> With a pool of 1 and 15 users, the average request took 17 ms, yet 95% of requests finished in under 3 ms and the worst one waited 3 seconds. HikariCP checks the connections a thread used before, so a thread that just returned one often gets it straight back while others keep waiting. In the table above, the worst request shrank from 2.7 s to 0.2 s as the pool grew. Always look at the worst and p95 numbers, not only the average.
+
+### A method, not a magic number
+
+**1. Start from the database's CPU count.** The rule of thumb from the PostgreSQL wiki and HikariCP's "About Pool Sizing" page:
+
+```text
+connections = (CPU cores × 2) + number of disks
+```
+
+The database can run about one query per core at a time, and the "× 2" leaves room for queries briefly waiting on disk or network. Here that gives roughly 24, but the app was sharing the same 12 cores, and the measured sweet spot was lower.
+
+**2. Check it with Little's Law.** Connections in use = requests per second × how long each request holds a connection:
+
+```text
+4,000 requests/s × 1.2 ms per query = about 5 connections busy at any moment
+```
+
+That's why a pool of 5 already ran near full capacity.
+
+**3. Measure, then pick the smallest pool at the plateau.** Grow the pool until throughput stops rising. If query times inside the database start climbing instead, you've gone too far.
+
+**4. Count the total, not per instance.** The budget is for the whole database. Six instances with a pool of 20 each open 120 connections. Divide the budget between them, or put a pooler such as PgBouncer in front.
+
+## The 50 ms call that eats your pool
+
+Step 2 has a catch: "how long each request holds a connection" isn't the same as "how long the query takes". This test sends 15 users × 20 requests. Each request reads one product inside a transaction, then calls a fake payment API that takes 50 ms:
+
+```java file="HoldingConnection.java"
+if (callInsideTransaction) {
+    callPaymentApi();                   // BAD: the connection sits idle, but nobody else can use it
+    conn.commit();
+    conn.close();
+} else {
+    conn.commit();
+    conn.close();                       // GOOD: give the connection back first...
+    callPaymentApi();                   // ...then do the slow work
+}
+```
+
+```text
+inside:   [borrow][SELECT ~1 ms][------- payment API 50 ms -------][commit][return]
+outside:  [borrow][SELECT ~1 ms][commit][return][------- payment API 50 ms -------]
+```
+
+| API call                            | Pool | Requests per second | Average request | Average wait for a connection |
+| ----------------------------------- | ---- | ------------------- | --------------- | ----------------------------- |
+| inside the transaction              | 5    | 88–91               | 165–171 ms      | 73–75 ms                      |
+| outside (connection returned first) | 5    | 286–288             | 52 ms           | \~1 ms                        |
+| inside the transaction              | 15   | 283–285             | 53 ms           | \~0.1 ms                      |
+
+Moving one line made the same 5 connections serve 3× more requests.
+
+Little's Law predicts the first row: 5 connections ÷ 0.051 s each ≈ 98 requests per second at most, and 88–91 was measured. With the call outside, each connection is held for about 1 ms, so the same 5 could serve thousands per second. The 286 here is limited only by the 15 users themselves, each waiting 50 ms per request.
+
+During the slow run, Postgres showed the problem directly. `pg_stat_activity` listed all 5 connections as `idle in transaction`: the whole pool was held by code that was only waiting on the API.
+
+> \[!WARNING] The fix that looks right
+> A pool of 15 matched the fast result, using 3× the connections. But the pool you need now grows with traffic × hold time, so it breaks again when traffic grows or more instances are deployed. The real fix is not holding the connection.
+
+In production this usually comes from a `@Transactional` service method that also calls another service, sends an email or uploads a file. Another common source is Spring's `spring.jpa.open-in-view`, which is on by default and keeps a connection for the whole web request.
+
+## Distributed: many servers, one database
+
+Everything up to this point ran on a single app server, but that is rarely how production looks. You usually run several copies of the same service behind a load balancer, and each copy creates its own HikariCP pool when it starts. The pools have no idea the other servers exist, yet they all open connections to the same Postgres instance, so the number Postgres actually sees is the number of servers multiplied by the pool size of each one:
+
+```text
+connections to Postgres = app servers × pool size per server
+6 servers × 5           = 30   >   max_connections (20)
+```
+
+A pool of 5 is a sensible size for one server, but six servers with that pool already need more connections than the database allows. The number of servers isn't fixed either: autoscaling adds servers when traffic goes up, and a rolling deploy runs the old and new versions side by side for a while, so the total tends to grow exactly when the database is at its busiest.
+
+### How I simulated it
+
+To reproduce this, I wrote a small program (`Distributed.java`) that starts six "servers", each with its own HikariCP pool of 5 connections. They start half a second apart, the way pods come up one after another during a deploy or a scale-out. For convenience all six live in the same Java process, but every pool opens its own connections, so from Postgres's point of view it's no different from six separate machines.
+
+Each server then sends 30 requests from 10 threads. Instead of the products query, every request runs `SELECT pg_sleep(0.05)`, so each one holds its connection for a predictable 50 ms, which makes the results easy to check against Little's Law later. Postgres is still limited to 20 connections, and a separate thread polls `pg_stat_activity` during the run to record the highest number of real connections Postgres had open at once. I ran it twice connecting straight to Postgres, and twice through PgBouncer.
+
+### Without PgBouncer
+
+This is what the direct run printed, and both runs looked the same:
+
+```text
+  replica-0  ok= 30  failed=  0
+  replica-1  ok= 30  failed=  0
+  replica-2  ok= 30  failed=  0
+  replica-3  ok= 30  failed=  0
+  replica-4  ok=  0  failed= 30 [FATAL: sorry, too many clients already]
+  replica-5  ok=  0  failed= 30 [FATAL: sorry, too many clients already]
+mode=direct  time=9.01s  app-side conns=30  peak REAL postgres conns=19
+```
+
+The first four servers between them took 19 connections, which was everything Postgres would hand out once the monitoring connection was counted. By the time the last two servers started there was nothing left, so they couldn't open a single connection, and all 60 of their requests failed with `too many clients already`. The run took 9 seconds mostly because of those failures, since each failing request waited for the pool's 3-second connection timeout before giving up.
+
+In production, the last servers to start would be the new ones added during a scale-out, which means the extra capacity you were paying for would spend the traffic spike returning errors.
+
+### How PgBouncer works
+
+PgBouncer is a lightweight connection pooler that runs as its own process between the application servers and Postgres. It speaks the same protocol as Postgres, so the application doesn't need any code changes; only the host and port in the JDBC URL change (6432 instead of 5433 in my case). The apps connect to PgBouncer as if it were the database, and PgBouncer keeps its own small pool of real Postgres connections, which it lends out to clients as they need them.
+
+```mermaid
+flowchart LR
+    S1["server 1<br/>pool of 5"] --> PB["PgBouncer<br/>accepts up to 500 clients"]
+    S2["server 2<br/>pool of 5"] --> PB
+    S3["..."] --> PB
+    S6["server 6<br/>pool of 5"] --> PB
+    PB -- "at most 10<br/>real connections" --> PG[("Postgres")]
+```
+
+The reason this helps is that most of the connections an application holds are idle most of the time. A connection sitting unused in a HikariCP pool, or one whose request is busy doing something other than talking to the database, doesn't need a Postgres process behind it at that moment. PgBouncer only attaches a real connection to a client while the client is using it, and then hands it to someone else. The connections to PgBouncer itself are cheap, because PgBouncer is a single process that handles all of its clients in one event loop, using about 2 KB of memory per connection by default, instead of starting an operating-system process for each one the way Postgres does.
+
+How long a client keeps a real connection is decided by the pool mode. In `session` mode a client keeps it until it disconnects, and since application pools keep their connections open for hours, that saves the cost of connecting but doesn't reduce the number of connections at all. In `transaction` mode, which my app uses and which suits most web applications, the real connection goes back to PgBouncer as soon as the transaction commits or rolls back. `statement` mode returns it after every single statement, which means transactions with more than one statement aren't allowed.
+
+### With PgBouncer
+
+PgBouncer runs in Docker next to Postgres, and these are the settings that matter for the app:
+
+```yaml file="docker-compose.yml"
+POOL_MODE: transaction      # server conn is lent out per TRANSACTION, not per client
+DEFAULT_POOL_SIZE: "10"     # max REAL connections PgBouncer opens to Postgres
+MAX_CLIENT_CONN: "500"      # how many app connections PgBouncer will accept
+SERVER_IDLE_TIMEOUT: "5"    # close idle server conns after 5s (default 600s)
+```
+
+The short idle timeout is only there so that real connections left over from one run are closed before the next one starts. On the application side, the only change is the JDBC URL, which now points at PgBouncer's port (I'll come back to `prepareThreshold=0` when we get to what PgBouncer costs):
+
+```java file="Db.java"
+public static final String BOUNCER_URL =
+        "jdbc:postgresql://localhost:6432/demo?prepareThreshold=0";
+```
+
+With the same six servers and pools, every request succeeded in both runs:
+
+```text
+  replica-0 ... replica-5  ok= 30  failed=  0
+mode=bouncer  time=0.97s  app-side conns=30  peak REAL postgres conns=10
+```
+
+The applications held 30 connections between them, but Postgres never saw more than the 10 that PgBouncer was allowed to open. The run took 0.97 seconds, which is close to what Little's Law predicts: 10 connections that are each busy for 50 ms per request can serve about 200 requests a second, so 180 requests should take roughly 0.9 seconds.
+
+The six servers still kept their own HikariCP pools, and that's intentional. The application pool saves the cost of connecting to PgBouncer on every request, while PgBouncer limits the total that reaches the database, so in practice you want both.
+
+### Other features worth knowing
+
+Beyond the pooling itself, a few settings are worth knowing about if you run PgBouncer in production. `default_pool_size` limits the real connections for each user and database pair, `max_db_connections` caps a database as a whole, and `max_client_conn` limits how many client connections PgBouncer accepts. Clients over the limit wait in PgBouncer's queue instead of getting an error, for up to `query_wait_timeout` (120 seconds by default), and `reserve_pool_size` lets it open a few extra connections when clients have been waiting longer than `reserve_pool_timeout`.
+
+For monitoring, PgBouncer has an admin console: you connect to a special database called `pgbouncer` and run commands such as `SHOW POOLS;`. Its `cl_waiting` column shows how many clients are waiting for a real connection and `maxwait` shows how long the oldest one has been waiting, and those two are the numbers worth alerting on. The console also has `PAUSE` and `RESUME`. `PAUSE` lets the running transactions finish and then holds new ones in the queue until `RESUME`, so a quick database restart or failover looks like a short delay to the application rather than a burst of connection errors.
+
+### What it costs
+
+Transaction mode has one consequence you have to design around. Two transactions from the same application connection can run on different Postgres connections, so anything that's meant to last longer than one transaction stops working reliably: session settings made with `SET` (`SET LOCAL` is fine), session-level advisory locks, `LISTEN`, and temporary tables. Prepared statements used to be the most common problem, and that's why the app's JDBC URL has `prepareThreshold=0`: it stops the driver from creating server-side prepared statements that a later transaction, running on a different connection, wouldn't find. PgBouncer 1.21 and later can track prepared statements itself when `max_prepared_statements` is set.
+
+It's also one more component to run and keep available. A single PgBouncer is a single point of failure, and because it's single-threaded, one process can only use one CPU core, so larger setups run several of them. Where it runs matters as well: one PgBouncer in front of the database limits the total, but a PgBouncer sidecar next to each application server only saves the cost of connecting, because six sidecars with 10 connections each still add up to 60.
+
+Finally, PgBouncer doesn't help with the problem from the previous section. If the application holds a transaction open while it waits on a 50 ms API call, that transaction keeps a real Postgres connection the whole time, with or without PgBouncer, because PgBouncer can only share connections between transactions. On managed databases, AWS RDS Proxy and the poolers built into several hosted Postgres services do the same job, with similar trade-offs.
+
+## How to spot these in production
+
+* **Connection states.** Group `pg_stat_activity` by state. Many `idle in transaction` sessions mean the app is holding connections while it does something else:
+
+  ```sql
+  SELECT state, count(*) FROM pg_stat_activity
+  WHERE backend_type = 'client backend'
+  GROUP BY state;
+  ```
+* **New connections per second.** If `sessions` in `pg_stat_database` climbs quickly, something isn't using a pool.
+* **Pool metrics.** HikariCP publishes how many requests are waiting (`hikaricp.connections.pending`), how long it takes to get a connection (`hikaricp.connections.acquire`) and how long each one is held (`hikaricp.connections.usage`). Requests waiting while the database is idle means connections are held too long, or the pool is too small.
+* **Query time inside the database.** If it rises while throughput stays flat, the pool is too big.
+
+## Fixes, and what each one costs
+
+| Fix                                                 | What it buys you                                                                                | What it costs                                                                                  |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Use a pool                                          | 5.5× throughput here, and a hard cap on connections                                             | Opening the pool once at startup (\~270 ms here). Extra users wait in the app's queue          |
+| Size it near the CPU core count                     | The database stays busy but not crowded                                                         | You have to measure, and the right number changes with the queries and hardware                |
+| Hold a connection only for database work            | 3× throughput from the same 5 connections here                                                  | Restructuring code: no remote calls inside a transaction                                       |
+| Split the budget across instances, or add PgBouncer | The total stays under `max_connections` as you scale out: 30 app connections, 10 real ones here | One more component to run. In transaction mode, session state doesn't carry over               |
+| Set a connection timeout                            | A full pool fails fast instead of hanging                                                       | Requests fail during spikes instead of waiting. HikariCP's default is 30 s; this app used 10 s |
+
+## What I got wrong
+
+My first pool-size sweep used 15 users. In that session, a pool of 15 was slower than a pool of 8 (3,804 against 4,609 requests per second), and I nearly wrote "bigger pools are slower" as a finding.
+
+Re-running each size 3 times two days later gave 8 → about 5,000 and 15 → anywhere from 4,900 to 6,700. Fifteen connections is only just above the 12 cores, so the result depended on whatever else the machine was doing. One run is not a result. The finding that held in every session was the rising query time, which is why the sizing section above uses the 80-user test.
+
+> \[!TIP] The short version - numbers
+>
+> * Without a pool, 75% of each request went to opening a connection. A pool of 5 served 5.5× more requests per second.
+> * With 30 users and a limit of 20 connections, 39% of requests failed without a pool, and none with one.
+> * Past the number of CPU cores, a bigger pool added no throughput. Each query just got slower: 3.3 ms with 20 connections, 11.4 ms with 80.
+> * A 50 ms API call made while holding a connection cut throughput from \~287 to \~90 requests per second. A bigger pool hid it. Moving one line fixed it.
+> * 6 servers with a pool of 5 each, against a limit of 20: the last 2 servers failed every request. Through PgBouncer, all requests succeeded on 10 real connections.
+
+## Takeaways
+
+* Opening a connection per request wastes most of each request, and fails outright at the connection limit. Use a pool.
+* Start near the database's CPU core count, then measure. Past that point, a bigger pool only moves the queue into the database.
+* The pool size is a budget for the whole database, not for each instance. With many servers, a pooler like PgBouncer keeps that total fixed however many servers you run.
+* Hold a connection only while you're talking to the database.
+
+> \[!NOTE] Caveats
+> The database ran on the same machine as the app, without TLS. With a remote database and TLS, as managed cloud databases usually require, opening a connection often costs 20–100 ms, so the gap would be larger than measured here. The app and Postgres shared 12 cores; on a dedicated database server the sweet spot moves up, closer to the cores × 2 rule. These were short read queries: for slow queries, connecting matters less, but the connection limit still applies. Results varied by about ±15% between runs.

@@ -1,0 +1,256 @@
+---
+title: "Every customer got three invoices: the cron job that runs on every server"
+description: "A scheduled job inside an app with three instances, measured. Why 'check first' and job locks still send duplicates, why only idempotent work stops them, and what a crash halfway through does to each."
+pubDatetime: 2026-11-23T09:00:00Z
+series: "Production failures, measured"
+seriesPart: 3
+featured: true
+tags:
+  - scheduling
+  - postgres
+  - distributed-systems
+  - java
+---
+
+On the 1st of every month at 09:00, the app emails every customer their invoice. It takes one annotation:
+
+```java
+@Scheduled(cron = "0 0 9 1 * *")   // 09:00 on the 1st of every month
+void sendInvoices() { ... }
+```
+
+It works for a year. Then the app is scaled out to three instances, and every customer gets three invoices.
+
+This post rebuilds that with three small Java processes and Postgres, and measures the usual fixes, including what each one does when a server crashes halfway through the job.
+
+> [!TIP] The short version
+>
+> - With 3 servers, the job ran 3 times: 15 emails for 5 customers.
+> - Checking "was this invoice already sent?" before each email: still 15.
+> - A job lock brought it down to 5, until one server's scheduler fired 3 seconds late: 10.
+> - Claiming each invoice with a unique key before sending it gave 5 in every case. But a crash between the claim and the email loses that email, and the database says it was sent.
+
+## The setup
+
+- **Database:** Postgres 17 in Docker, with 5 customers.
+- **App:** 3 copies of the same Java program, each a separate process with the same scheduled job.
+- **Timing:** a script makes all three schedulers fire at the same moment. In the `late` variant, server-3 fires 3 seconds after the others.
+- **Email:** simulated, taking 200 ms each. Every email sent is recorded in an `invoices_sent` table, so the database itself shows the duplicates.
+
+```mermaid
+flowchart LR
+    S1["server-1<br/>scheduler"] --> DB[("Postgres<br/>customers, invoices_sent")]
+    S2["server-2<br/>scheduler"] --> DB
+    S3["server-3<br/>scheduler"] --> DB
+    S1 --> E["Email service"]
+    S2 --> E
+    S3 --> E
+```
+
+## Why the job lives in the app
+
+Putting the job in the app is the simplest thing that works. It's one annotation, it uses the app's own code, config and database connection, and there's no extra infrastructure to run. On one server it's correct: one scheduler, one run.
+
+The catch is that a scheduler inside the app runs once per instance. Spring's `@Scheduled`, `setInterval` in Node, Quartz with in-memory storage: every copy of the app has its own scheduler, and none of them knows the others exist.
+
+## The failure: three schedulers, three runs
+
+With all three servers running the job as-is, 15 emails went out, in both runs. The database showed exactly what happened:
+
+```text
+       email       | invoices_sent |           sent_by
+-------------------+---------------+------------------------------
+ alice@example.com |             3 | server-2, server-1, server-3
+ bob@example.com   |             3 | server-2, server-1, server-3
+ ...
+```
+
+Nothing failed. Each server did its job correctly. This usually shows up the day the app is scaled out, or the first time autoscaling adds an instance before 09:00.
+
+## Three fixes, measured
+
+| Mode | What each server does | Emails sent (correct = 5) |
+| --- | --- | --- |
+| `naive` | Runs the job | 15, 15 |
+| `check` | Before each email, checks whether a row already exists for this customer and month | 15, 15 |
+| `lock` | Tries to take a job lock first, and skips the job if it's taken | 5, 5 |
+| `lock`, server-3 late | Same, but server-3 fires 3 s late | 10, 10 |
+| `idempotent` | Claims each invoice with a unique key before sending it | 5, 5 |
+| `idempotent`, server-3 late | Same, server-3 fires 3 s late | 5, 5 |
+
+<Tabs>
+<Tab group="cron" label="check first" checked>
+
+```java file="InvoiceServer.java"
+if (alreadySent(customerId)) {     // SELECT count(*) FROM invoices_sent WHERE customer_id = ? AND month = ?
+    continue;
+}
+sendEmail(email);                  // 200 ms
+recordSent(customerId);            // INSERT INTO invoices_sent ...
+```
+
+It looks safe, and it sent exactly as many emails as doing nothing.
+
+```mermaid
+sequenceDiagram
+    participant S1 as server-1
+    participant S2 as server-2
+    participant DB as Postgres
+    S1->>DB: already sent to alice? → no
+    S2->>DB: already sent to alice? → no
+    S1->>S1: send email (200 ms)
+    S2->>S2: send email (200 ms)
+    S1->>DB: INSERT alice
+    S2->>DB: INSERT alice
+    Note over S1,S2: alice gets two invoices
+```
+
+All three servers checked alice at the same moment, all saw "not sent yet", and all sent. The check and the send aren't one atomic step, and the gap between them is where the duplicates come from. It's the same check-then-act race as the [lost update](/posts/lost-updates-and-hot-rows/).
+
+</Tab>
+<Tab group="cron" label="job lock">
+
+A lock row with an expiry time (a lease), taken with one atomic `UPDATE`. This is how ShedLock works:
+
+```sql
+UPDATE job_locks
+SET locked_until = now() + interval '2 seconds', locked_by = ?
+WHERE job_name = 'send-invoices' AND locked_until < now()
+```
+
+Exactly one server's `UPDATE` changes a row; the others update 0 rows and skip the job. Result: 5 emails, all from one server. The expiry uses the database's clock (`now()`), so the servers' own clocks don't matter.
+
+Then server-3 fired 3 seconds late:
+
+```mermaid
+sequenceDiagram
+    participant S2 as server-2
+    participant DB as Postgres
+    participant S3 as server-3
+    S2->>DB: take lock until 09:00:02 ✓
+    S2->>S2: send 5 invoices (~1 s)
+    Note over DB: 09:00:02, the lease expires
+    S3->>DB: 09:00:03, take lock ✓
+    S3->>S3: send the same 5 invoices again
+```
+
+10 emails. A lock only stops jobs that run at the same time. It prevents overlap, not a second run. The same thing happens when:
+
+- the lease is shorter than the job (ShedLock's `lockAtMostFor` set too low),
+- a server restarts and its scheduler "catches up" on a missed run,
+- someone re-triggers the job by hand.
+
+</Tab>
+<Tab group="cron" label="idempotent ✓">
+
+Every server runs the job, but each invoice can only be claimed once. The table has `UNIQUE (customer_id, month)`, and each server claims an invoice before sending it:
+
+```java file="InvoiceServer.java"
+static boolean claimInvoice(int customerId) throws SQLException {
+    PreparedStatement insert = conn.prepareStatement(
+            "INSERT INTO invoices_sent (customer_id, month, sent_by) VALUES (?, ?, ?) ON CONFLICT DO NOTHING");
+    insert.setInt(1, customerId);
+    insert.setString(2, MONTH);
+    insert.setString(3, serverName);
+    return insert.executeUpdate() == 1;     // 0 rows: another server already claimed it
+}
+```
+
+For each invoice, only one server's `INSERT` succeeds. The others insert nothing and move on to the next customer. 5 emails when the servers ran together, and 5 when server-3 was late: it found every invoice already claimed. No lock was needed at all.
+
+A bonus: the work spread out on its own. alice was sent by server-1, bob by server-2 and carol by server-3, because each server claims whichever invoice is still free.
+
+</Tab>
+</Tabs>
+
+## When a server crashes halfway
+
+The next question is what each fix does when the job is half finished. In this test, server-1 starts first, sends one email, then crashes on the next customer. The crash is `Runtime.halt`, like `kill -9`: no cleanup code runs.
+
+| Mode | Emails sent (correct = 5) | What happened |
+| --- | --- | --- |
+| `lock` | 1, 1 | server-1 still "held" the lock. The other servers saw it taken and skipped. 4 customers got nothing, and nobody retried |
+| `idempotent` | 4, 4 | The other servers sent everything still unclaimed. bob had been claimed by server-1 but never sent, and the table says he was |
+
+With the lock, the lease expiring 2 seconds later doesn't help: the schedulers won't fire again until next month. A lock with no expiry at all would be worse, because it would stay taken forever.
+
+With idempotent claims, the damage is one email instead of four, but it's silent. The table says bob got his invoice.
+
+> [!IMPORTANT] Pick which way you fail
+> Claim, then send (this demo) is at-most-once: a crash between the two loses that email. Send, then record is at-least-once: a crash between the two sends it again. Exactly once across two systems, a database and an email provider, doesn't exist. Real systems use a status column (`claimed` → `sent`) plus a sweeper that retries claims stuck in `claimed` for too long. Where the email provider accepts an idempotency key, they pass one too, so a retry doesn't send twice.
+
+## How to spot it in production
+
+- **Runs per schedule.** Log the job's start with the instance name. More than one start per schedule is this bug.
+- **Duplicate keys.** Without a unique constraint, a query like this finds them:
+  ```sql
+  SELECT customer_id, month, count(*) FROM invoices_sent
+  GROUP BY customer_id, month HAVING count(*) > 1;
+  ```
+- **Units processed vs. expected.** 5 customers should mean 5 invoices. Fewer means a crash or a skipped run; more means duplicates.
+- **An alert when the job did not run.** Duplicates are loud, because customers complain. A job that silently stopped running is not.
+
+## Normal, good, best
+
+| Level | Solution | Why it works | What it costs |
+| --- | --- | --- | --- |
+| Not a fix | Check before acting | — | Still 3× (measured) |
+| Normal | Enable the job on one server only (a config flag, or a separate deployment with 1 replica) | Only one scheduler exists | Not demoed. If that instance is down or being deployed at 09:00, nobody sends invoices. During a rolling deploy, the old and new instance may both run |
+| Good | A job lock in a shared store: a lease row (ShedLock), `pg_try_advisory_lock`, or Redis `SET NX PX` | Any server can run the job, but only one at a time | Only prevents overlap: a late run repeats the whole job (measured: 10 emails). The lease length is a guess |
+| Best | Idempotent work: a unique key per unit of work, claimed before doing it | Duplicates are impossible, however many times or wherever the job runs | Needs a natural key per unit of work, and a plan for crashes between claim and send |
+
+In production, "best" is usually idempotent work plus one trigger:
+
+- **One trigger, to avoid wasted work.** A Kubernetes `CronJob` with `concurrencyPolicy: Forbid`, a cloud scheduler such as EventBridge or Cloud Scheduler, or a lock as above.
+- **Idempotency, for correctness.** Even the Kubernetes documentation says a CronJob can occasionally create two Jobs, or none, for one scheduled time, and asks for jobs to be idempotent.
+- **A queue, for big jobs.** The scheduler only enqueues one message per customer. Workers process them with the same idempotency key, and get parallelism and retries for free.
+
+## Going further: a scheduler table
+
+There's one more design worth measuring: instead of a timer in each server, the jobs live in a table, and every server asks the table what's due.
+
+Each of the 3 servers runs one poller thread and 3 worker threads. Every 0.5 seconds, the poller claims available jobs in one atomic statement and puts them in a local queue. The workers take jobs from that queue, run them (100 ms each), and mark them `DONE`.
+
+```sql
+UPDATE jobs SET status = 'PICKED', time_at = clock_timestamp(), picked_by = ?
+WHERE id IN (
+    SELECT id FROM jobs
+    WHERE (status = 'PENDING' AND time_at < now())
+       OR (status = 'PICKED' AND time_at < now() - make_interval(secs => ?))
+    ORDER BY id
+    LIMIT ?
+    FOR UPDATE SKIP LOCKED      -- two pollers never claim the same row at the same moment
+)
+RETURNING id
+```
+
+A job is available when it's due, or when it was picked longer ago than the expiry (its picker looks dead). The test creates 200 jobs. Nine workers could finish them in about 2.2 seconds.
+
+| Prefetch (jobs a server may hold) | Expiry | Time to finish | Workers busy | Executions (200 = correct) | Per server |
+| --- | --- | --- | --- | --- | --- |
+| 3 | 5 s | 11.2 s, 11.2 s | 20% | 200 | 66 / 66 / 68 |
+| 100 | 5 s | 3.6 s, 3.6 s | 63% | 200 | 100 / 100 / 0 |
+| 100 | 2 s | 6.1 s, 6.2 s | 55–59% | 315, 303 | e.g. 100 / 100 / 115 |
+
+**A small prefetch made the poller the bottleneck.** Each server could hand out at most 3 jobs per poll, every 0.5 seconds: 3 servers × 3 jobs ÷ 0.5 s = 18 jobs per second, while 9 workers could do 90. 200 jobs ÷ 18 per second ≈ 11 seconds, exactly as measured. The workers sat idle 80% of the time.
+
+**A big prefetch let the first pollers hoard the work.** The first two servers to poll claimed 100 jobs each. The third found nothing in any of its 30 polls, and its 3 workers never ran a job.
+
+**Prefetch plus a short expiry caused duplicates.** A job's claim time is set when the poller claims it, but it only starts when a worker takes it from the local queue. Jobs at the back of a 100-job queue waited about 3 seconds, longer than the 2-second expiry. Other servers saw them as abandoned and claimed them again, while the first server still ran them. About half the jobs ran twice, and the whole batch finished slower because of the wasted work.
+
+Most polls also found nothing: 27–30 of each server's 30. Every poll is a query, and every claim an `UPDATE`, whether or not there's work. The usual fixes, not built here:
+
+- Claim only for idle workers, and poll again straight away after a poll that found jobs.
+- Or let each worker claim its own job (`LIMIT 1 ... SKIP LOCKED`), so claim time is start time.
+- Refresh the claim time when work starts, plus a heartbeat for long jobs, so "expired" means "silent for too long".
+- Wake pollers with Postgres `LISTEN/NOTIFY` instead of a fixed interval.
+
+## Takeaways
+
+- A scheduler inside a horizontally scaled app runs on every instance.
+- Locks reduce duplicate runs. Only idempotent work, with a unique key enforced by the database, prevents duplicate effects.
+- Use a single trigger for efficiency, and idempotency for correctness.
+- Decide in advance whether a crash should lose a unit of work or repeat it, and build the retry for that case.
+
+> [!NOTE] Caveats
+> The email is a 200 ms sleep; a real email service has its own retries and failures. The lease is 2 seconds and the "late" delay 3 seconds, to keep the demo short. In production a lease would be minutes, so the failure needs a bigger delay, such as a restart and catch-up, a re-trigger or a long GC pause, but the mechanism is the same. The 3 servers are 3 processes on one machine; to the database, that's the same as 3 hosts.

@@ -1,0 +1,192 @@
+---
+title: Capture Data Change using Postgres WAL
+description: Using postgres WAL!
+pubDatetime: 2026-11-29T16:01:00.000Z
+tags: []
+featured: true
+draft: false
+---
+Change data capture is something you would have read about casually when you read about caches, analytics, dashboards etc. There are whole lot of blogs you can read about CDC, in this one I will be building a very small CDC application just to explain its features, uses and as I build it I will scale it up as well.
+
+## Setup
+
+* Postgres running on docker with `wal_level=logical`
+* Java application connected to that postgres
+
+All the detailed code will be available on my github repo.
+
+## Understanding CDC and WAL&#x20;
+
+Step 1 is to actually understand CDC. So lets say you have a table of products. This table is being used by multiple services throughout the network. Service A uses it for fetching product metadata. Service B is using it for making the actual transactions on these products. The service A uses the metadata to do something, for example, calculate total number of products available. Service B, changes the item numbers.&#x20;
+
+Now, A generates reports beforehand because it does not want to do complex operations when a **generate** function is called. However, when B changes the numbers, A has to know that B has changed something. If it doesn't, it is going to have the stale data till a job is run, or generate is clicked. It could also be that the stale data is permitte for lets say upto 1000 discrepencies. So now service A has to keep watching till it knows that there is a change past the permitted value.
+
+This is where CDC kicks in. CDC lets A connect to CDC service (lets call it CDC service hereon), that notifies A whenever there is a change in the DB. This includes change directly through scripts, admins, ANY other service connected to the same schema DB. So now, A knows there is a change, and the application layer logic lets the service control what to do.
+
+### How does our CDC application know this?
+
+Everything is well and good if our CDC application was a blackbox that did this. But we want to create this blackbox.&#x20;
+
+Different DBs offer different ways of letting the application know the DB was changed. In case of postgres (our discussion here), there is something called a "Write Ahead log" that logs everything before it happens. This is like the transactional logs that DB refers to as its own ultimate source of truth. This also helps when a master DB goes down in a cluster of master and replicas.&#x20;
+
+We connect our application to this function of postgres, which it exposes through `DriverManager` in java.
+
+What we do with this is upto us. First lets write the code for this.
+
+```Watcher.java
+Connection replication = DriverManager.getConnection(
+                URL + "?replication=database&preferQueryMode=simple&assumeMinServerVersion=9.4", "demo", "demo");
+
+        PGReplicationStream stream = replication.unwrap(PGConnection.class)
+                .getReplicationAPI()
+                .replicationStream()
+                .logical()
+                .withSlotName(SLOT)
+                .withSlotOption("skip-empty-xacts", true)     // don't print transactions that changed no rows
+                .withStatusInterval(1, TimeUnit.SECONDS)      // report our position to Postgres every second
+                .start();
+
+```
+
+The code is simple. We get a connection to our DB, and establish a stream.
+
+```Watcher.java
+while (true) {
+            ByteBuffer message = stream.read();              // waits until Postgres sends the next change
+            String change = StandardCharsets.UTF_8.decode(message).toString();
+            String now = LocalTime.now().format(CLOCK);
+
+            if (change.startsWith("COMMIT")) {
+                // Acknowledge whole transactions: "I've handled everything up to here."
+                // Postgres may then delete that part of the WAL, and if this program restarts,
+                // it continues after this transaction instead of starting from the beginning.
+                LogSequenceNumber position = stream.getLastReceiveLSN();
+                stream.setAppliedLSN(position);
+                stream.setFlushedLSN(position);
+                System.out.println(now + "  " + change + "   (WAL position " + position.asString() + ", acknowledged)");
+            } else {
+                System.out.println(now + "  " + change);
+            }
+        }
+```
+
+With this basic setup, lets run the files.
+
+```
+docker compose up -d
+mvn -q compile exec:java -Dexec.mainClass=demo.Watcher    # terminal 1: leave it running
+docker compose exec postgres psql -U demo -d demo        # terminal 2: change something
+```
+
+!\[The watcher started in a terminal, printing "Watching for changes. Make one in psql..."]\(/S-1.png)
+
+My application is waiting for changes to be captured.
+
+In the other terminal, I have SQL running. I go ahead and write:
+
+```
+UPDATE products SET price = 102 WHERE id = 1;
+```
+
+!\[psql running UPDATE products SET price = 102 WHERE id = 1, which reports UPDATE 1]\(/S-2.png)
+
+!\[The watcher printing BEGIN 768, the UPDATE of the coffee mug's row, and COMMIT 768 with its WAL position]\(/S-3.png)
+
+In my application terminal, I can see this change got captured. What I do with this must be handled in my application, but for now we see that this change has been captured.&#x20;
+
+768 - transaction id
+
+10:20:52 - timestamp
+
+I have captured different usecases and my observations.
+
+## Observations
+
+**What the runs showed:**
+
+1. **Inserts, updates and deletes all appear,** each wrapped in `BEGIN`/`COMMIT` with its transaction id.&#x20;
+2. **Changes arrive only when the transaction commits.**
+3. **An `UPDATE` shows the whole new row, but a `DELETE` shows only the primary key** (`DELETE: id[integer]:2`). Postgres logs only the key for deleted rows by default. Seeing old values needs `ALTER TABLE ... REPLICA IDENTITY FULL`.
+4. **Schema changes don't appear.** `ALTER TABLE ... ADD COLUMN stock` printed nothing, and the next update simply included `stock[integer]:5`.
+5. **Every step is delivered, not just the final state.** A transaction that inserted, updated and then deleted the same row produced all three changes, even though the row doesn't exist at the end.
+6. **Nothing is lost while the watcher is down.** I stopped it, changed a price, and started it again. It printed only that missed change and repeated nothing it had already acknowledged.
+
+The final point is the most important one. My watcher can be stopped for a deploy, a crash or a restart, and it still doesn't miss anything: the changes made while it was down wait in the slot, and when it comes back it catches up from where it left off, in the same order they were committed.&#x20;
+
+**But it only goes back as far as the moment the slot was created**.&#x20;
+
+*Rows that already existed before that never passed through this slot, so a new service that needs the existing data as well has to copy the table first and then start reading changes. Debezium does exactly this with what it calls an initial snapshot: it creates the slot, reads the whole table as it was at that moment, and then streams every change made after it, so nothing falls into the gap between the two. And the catching up isn't free, because while the watcher is away, Postgres has to keep all of that WAL on disk, which I come back to below.*
+
+## How does Postgres know my watcher is even there?
+
+That last observation made me curious. If Postgres holds on to changes for my watcher while it's switched off, it must somehow know that the watcher exists. And what happens if two watchers connect at the same time? Do they share the changes between them, or does each one get everything?
+
+The answer starts with the connection itself. The watcher doesn't open a normal connection: `replication=database` in the JDBC URL asks for a replication connection, the same kind a read replica uses to follow the primary. For every replication connection, Postgres starts a dedicated process called a walsender, whose only job is to read the WAL, decode it and push the changes down that one connection. It shows up in `pg_stat_activity` like any other process:
+
+```sql
+SELECT pid, backend_type, client_addr, state FROM pg_stat_activity WHERE backend_type = 'walsender';
+```
+
+```text
+ pid | backend_type | client_addr | state
+-----+--------------+-------------+--------
+ 352 | walsender    | 172.29.0.1  | active
+```
+
+The client address, 172.29.0.1, is my own machine as seen from inside Docker's network.
+
+The second piece is the replication slot. Before it starts streaming, the watcher creates a slot called `watcher_slot`, just once, with `test_decoding`, the plugin that ships with Postgres and turns WAL records into the readable text you saw above:
+
+```java file="Watcher.java"
+PreparedStatement create = db.prepareStatement("SELECT pg_create_logical_replication_slot(?, 'test_decoding')");
+create.setString(1, slot);
+create.executeQuery();
+```
+
+A slot is Postgres's bookmark for one consumer. It lives in a small file inside Postgres's data directory (`pg_replslot/watcher_slot/state`, 200 bytes in my case), so it survives restarts of both the watcher and Postgres itself. When the watcher calls `.start()`, the driver sends `START_REPLICATION SLOT watcher_slot LOGICAL ...`, and the walsender takes ownership of that slot:
+
+```sql
+SELECT slot_name, active, active_pid, confirmed_flush_lsn FROM pg_replication_slots;
+```
+
+```text
+  slot_name   | active | active_pid | confirmed_flush_lsn
+--------------+--------+------------+---------------------
+ watcher_slot | t      |        352 | 0/1974AB0
+```
+
+The `active_pid` is the walsender from before. So Postgres doesn't really know anything about my Java program. What it knows is that one of its own processes has claimed the slot, and that there's an open connection on the other end of that process.
+
+From then on, the two sides keep talking to each other. The walsender pushes changes, and the watcher sends back small status messages saying how far it has got, which is what `setFlushedLSN` in the loop above is for. Postgres saves that position in the slot as `confirmed_flush_lsn`. When nothing is happening, the walsender sends keepalive messages, so each side knows the other is still there. This is also what made observation 6 work. When I restarted the watcher, it asked to start from the very beginning (`0/0`), Postgres saw that the slot's `confirmed_flush_lsn` was further along, and started from there instead, so I only got the one transaction I had missed.
+
+When the watcher goes away, Postgres notices in one of two ways. If the connection closes, because I pressed Ctrl+C or the program crashed, the walsender simply exits, and the slot goes back to `active = f` with an empty `active_pid`. If the watcher disappears without closing the connection, for example because the network drops or the process freezes, the walsender waits for `wal_sender_timeout` (one minute by default) without hearing anything back, and then gives up. Either way, the slot itself stays where it is. Being connected isn't what makes Postgres keep the WAL; the slot is. An inactive slot still holds its bookmark, and Postgres keeps every WAL record after it whether or not anyone ever comes back to read them, which on a busy database can eventually fill the disk.
+
+### What about two watchers?
+
+I tried this two ways. First, I started a second watcher on the same slot while mine was still running. It failed straight away:
+
+```text
+ERROR: replication slot "watcher_slot" is active for PID 352
+```
+
+A slot can only have one reader at a time. Postgres can't split one slot's changes between several readers, the way a Kafka consumer group splits partitions between its members.
+
+Then I gave the watcher an optional argument for the slot name, and started a second one with a slot of its own:
+
+```text
+mvn -q exec:java -Dexec.mainClass=demo.Watcher -Dexec.args=second_slot
+```
+
+Both ran side by side, each with its own walsender (pids 352 and 406), and when I updated the coffee mug, both of them printed the same transaction, 770. Each slot has its own bookmark and receives every change, so two slots behave like two separate Kafka consumer groups rather than two members of the same group.
+
+That isn't free, though. Each walsender decodes the WAL on its own, so every extra slot costs CPU on the database. Postgres keeps the WAL back to the slowest slot, so when I stopped the second watcher, its slot stayed where it was while mine kept moving, and everything after its bookmark was kept for it. And there are hard limits: `max_replication_slots` and `max_wal_senders` are both 10 by default. When several consumers really do need to share the work, the usual setup is a single slot feeding Kafka, which is what Debezium does, with a consumer group splitting the topic from there. When I was done, I dropped the extra slot so it wouldn't keep holding on to WAL:
+
+```sql
+SELECT pg_drop_replication_slot('second_slot');
+```
+
+### When does Postgres actually hear my acknowledgement?
+
+One thing surprised me while I was checking all this. The code sets `withStatusInterval(1, TimeUnit.SECONDS)`, so I assumed Postgres learns about each acknowledgement within a second. It doesn't. Transaction 770 was printed at 10:31:14, a few seconds later the slot still pointed to a position before it, and it had only moved past it by the time I checked again at 10:31:38. The slot caught up with the end of the WAL at 10:32:04, about 50 seconds after the print.
+
+The reason is that the driver only sends its status message when something arrives from Postgres, either the next change or a keepalive, and at most once per interval. When the database is quiet, the acknowledgement for the last transaction just waits for the next keepalive. If the watcher crashes inside that window, Postgres still believes the transaction wasn't handled and sends it again when the watcher comes back. That's at-least-once delivery, and it's why whatever a CDC consumer does with a change has to be safe to do twice. Calling `stream.forceUpdateStatus()` straight after `setFlushedLSN` sends the status immediately and makes the window much smaller, but it never quite goes away, because the program can always crash between handling a change and acknowledging it.

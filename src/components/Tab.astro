@@ -1,0 +1,13 @@
+---
+// One tab inside <Tabs>. See Tabs.astro.
+type Props = { group: string; label: string; checked?: boolean };
+
+const { group, label, checked = false } = Astro.props;
+const id = (group + "-" + label).replace(/[^a-zA-Z0-9-]/g, "-");
+---
+
+<input class="tab-radio" type="radio" name={group} id={id} checked={checked} />
+<label class="tab-label" for={id}>{label}</label>
+<div class="tab-panel">
+  <slot />
+</div>

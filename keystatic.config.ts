@@ -1,0 +1,77 @@
+// Keystatic: the browser editor for posts. Start `pnpm dev`, then open http://localhost:4321/keystatic
+// It reads and writes the same .mdx files in src/content/posts/ that the site is built from.
+// Every front matter field from src/content.config.ts is listed here, so saving never drops one.
+import { config, fields, collection } from "@keystatic/core";
+import { repeating, wrapper } from "@keystatic/core/content-components";
+
+export default config({
+  storage: { kind: "local" },
+  ui: {
+    brand: { name: "Production Failures, Measured" },
+  },
+  collections: {
+    posts: collection({
+      label: "Posts",
+      path: "src/content/posts/*",
+      slugField: "title",
+      format: { contentField: "content" },
+      entryLayout: "content",
+      columns: ["title", "pubDatetime"],
+      schema: {
+        title: fields.slug({
+          name: { label: "Title" },
+          slug: {
+            label: "URL slug",
+            description: "Becomes the file name and the post's URL",
+          },
+        }),
+        description: fields.text({
+          label: "Description",
+          description: "Shown under the title in post lists, and in search results",
+          multiline: true,
+        }),
+        pubDatetime: fields.datetime({ label: "Published" }),
+        modDatetime: fields.datetime({ label: "Last updated (optional)" }),
+        series: fields.text({ label: "Series (optional)" }),
+        seriesPart: fields.integer({ label: "Part number in the series (optional)" }),
+        tags: fields.array(fields.text({ label: "Tag" }), {
+          label: "Tags",
+          itemLabel: props => props.value,
+        }),
+        featured: fields.checkbox({ label: "Featured on the home page" }),
+        draft: fields.checkbox({ label: "Draft (not published)" }),
+
+        // Theme fields that are rarely set: kept in the file, not shown in the editor
+        author: fields.ignored(),
+        ogImage: fields.ignored(),
+        canonicalURL: fields.ignored(),
+        hideEditPost: fields.ignored(),
+        hideToc: fields.ignored(),
+        timezone: fields.ignored(),
+
+        content: fields.mdx({
+          label: "Content",
+          components: {
+            // <Tabs> holds <Tab>s; see src/components/Tabs.astro
+            Tabs: repeating({
+              label: "Tabs",
+              children: ["Tab"],
+              schema: {},
+            }),
+            Tab: wrapper({
+              label: "Tab",
+              schema: {
+                group: fields.text({
+                  label: "Group",
+                  description: "Same value for every tab in one <Tabs>",
+                }),
+                label: fields.text({ label: "Tab title" }),
+                checked: fields.checkbox({ label: "Open by default" }),
+              },
+            }),
+          },
+        }),
+      },
+    }),
+  },
+});

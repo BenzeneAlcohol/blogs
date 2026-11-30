@@ -1,0 +1,410 @@
+---
+title: 'Postgres says 101, Redis says 100: keeping a cache in sync, measured'
+description: >-
+  Cache-aside with Redis in front of Postgres. Five common ways of handling the
+  cache when the data changes, how often each one left the old price behind,
+  what each costs in read throughput, and which companies use which.
+pubDatetime: 2026-11-25T09:00:00.000Z
+series: Production failures, measured
+seriesPart: 5
+tags:
+  - caching
+  - redis
+  - postgres
+  - java
+  - distributed-systems
+featured: true
+draft: false
+---
+Caching is the most talked after thing. At work we were building a "decision tree" to evaluate a bunch of rules faster. But we realized loading the decision tree from the database was getting costly and that a bunch of customers were invoking a specific ruleset more often than others. Ie., specific processes were more common than the rest. This obviously meant we could cache the decision tree and use it.&#x20;
+
+That made me wonder, what are the different ways of **validaing** and **invalidating** the cache. Loading onto the memory is straight forward. You keep your cache (redis, memacaches, or an application layer cache like caffiene). You serve requests from it. But how do you know its no longer valid? When the data changes, what are you supposed to do with the copy sitting in Redis? Update it? Delete it? Delete it before you write to the database, or after?
+
+There's an old line, usually credited to Phil Karlton, that there are only two hard things in computer science: cache invalidation and naming things. I wanted to see for myself how hard the first one really is, so I built a tiny shop with a single product, a coffee mug, and tried the usual ways of keeping its cached price in sync while customers keep reading it and a pricing job keeps changing it. In this blog, I'll be going over:
+
+1. What cache-aside is, and the detail about it that causes every bug later on: readers write to the cache too.
+2. The simplest stale cache of all, a write that never touches the cache, and what a TTL does about it.
+3. Five strategies for handling the cache on a write, run under concurrent traffic: how often each one left the wrong price behind, why, and which companies use it.
+4. What each strategy costs in read throughput, which turned out to be as big a difference as correctness.
+5. The caching methods I didn't test, which method suits which kind of data, how Uber combines several of them, and what to monitor.
+
+Every number in this post comes from an actual run of the code, which is about 550 lines of plain Java.
+
+## The setup
+
+The shop has one table with one row in it: product 1, a coffee mug priced at 100. Postgres 17 holds the real price, and Redis 7 holds a copy of it under the key `product:1:price`, which expires after 60 seconds. Both run in Docker, and the application is plain Java 21 with the Postgres JDBC driver and Jedis for Redis.
+
+The query that reads the price is slow on purpose. It runs `SELECT price, pg_sleep(0.05) FROM products WHERE id = 1`, so it takes 50 ms, standing in for the kind of heavy query with joins and aggregations that makes you reach for a cache in the first place. Reading the same price from Redis takes about 0.3 ms. That gap is the whole reason to have a cache, and, as it turns out, those 50 ms are also where most of the trouble comes from.
+
+```mermaid
+flowchart LR
+    Customers -- "1. GET price" --> Redis[(Redis)]
+    Customers -- "2. on a miss: SELECT, 50 ms" --> Postgres[(Postgres)]
+    Customers -- "3. SET price" --> Redis
+    Admins -- "UPDATE price" --> Postgres
+    Admins -. "delete or update the copy" .-> Redis
+```
+
+### Cache-aside, and who writes to the cache
+
+The read path uses the pattern called cache-aside. AWS's documentation calls it lazy loading, and Facebook's memcache paper calls it a look-aside cache, but it's the same idea: the application, not the cache, is in charge. It asks Redis first, and only on a miss does it go to the database and then store what it found.
+
+```java file="Shop.java"
+static int getPrice(Connection db) throws SQLException {
+    String cached = cacheGet();
+    if (cached != null) {
+        return Integer.parseInt(cached);     // cache hit: fast, no database
+    }
+
+    int price = readPriceFromDatabase(db);   // cache miss: slow query (50 ms)
+
+    // Put it in the cache for the next request.
+    // DANGER: this price was read 50 ms ago. It may already be out of date.
+    cacheSet(price);
+    return price;
+}
+```
+
+The comment in the middle is the detail everything else in this post depends on. With cache-aside, the code that changes prices isn't the only thing writing to Redis. Every customer whose request missed the cache also writes to it, and what it writes is whatever it read from Postgres at the start of its 50 ms query. So Redis has two kinds of writers that know nothing about each other, and every bug below comes from the two of them writing in the wrong order.
+
+### Why cache at all
+
+Before breaking it, here's the cache doing its job. The first read misses and goes to Postgres, the next two are served from Redis, and after the price is changed to 120 (database first, then the cache entry is deleted) the next read misses once and refills it:
+
+```text
+1st read (cache is empty)    price=100    55.55 ms   from DATABASE
+2nd read                     price=100     0.26 ms   from CACHE
+3rd read                     price=100     0.30 ms   from CACHE
+-- the app changes the price to 120 (write database, then delete the cache entry)
+read after update            price=120    52.17 ms   from DATABASE
+next read                    price=120     0.20 ms   from CACHE
+```
+
+A cache hit was about 200 times faster than the query, and Postgres did no work at all for it. The cost is that the price now exists in two places, and from now on every write has to keep the two copies in agreement.
+
+## The write that forgot the cache
+
+The most common stale cache in real systems has no race in it at all. The app reads the price, so 100 is now cached. Then something changes the price without going through the application code. In my demo it's plain SQL, the kind a batch job, a migration or an admin fixing a typo would run:
+
+```sql
+UPDATE products SET price = 80 WHERE id = 1;
+```
+
+Nothing tells Redis that this happened. I ran this twice, once with a 10 second TTL on the cached price and once with no TTL, and read the price once a second for the next 12 seconds:
+
+| Cache TTL | What customers saw                                                                                                                              |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 10 s      | 100 (wrong) for the first 9 checks, then 80 from the 10th second on, once the cached copy expired and the next reader refilled it from Postgres |
+| none      | 100 (wrong) in all 12 checks, and Redis reported a TTL of `-1`, meaning the wrong price would never expire                                      |
+
+With a TTL, the mistake heals itself. Without one, it stays until someone happens to change the price again through the code that knows about the cache. In a real codebase, the list of things that write to a table without going through that code is longer than people expect: batch jobs, admin scripts, data migrations, a second service sharing the database, or a new endpoint written by someone who didn't know the cache existed. That's why the caching guides from both AWS and Microsoft tell you to give cached entries an expiry. It's the one protection that also covers the write paths you don't know about.
+
+When a team does this on purpose, it has a name: write-around. Writes go straight to the database, the cache is left alone, and the TTL decides how long readers may see the old value. That's a perfectly reasonable choice for data where being a minute behind doesn't matter, like a product description or a count of reviews.
+
+## Write strategies
+
+There are 2 ways for a cache to be updated.
+
+1. By the reader: When there is a cache miss, the reader updates the cache.
+2. By the writer
+
+The writer part is tricky because *when* will you cache? If you think about it, should the writer cache first, then write to DB? Or DB first, then write to cache? Which one would be better? There are multiple strategies around this. This is what our discussion will be upon.
+
+The reader and writer can be clubbed. Ie., an actual writer DOES NOT write to the cache. It only deletes the key from the cache. The reader, since the key is no longer available takes care or taking the data into the cache and then keeping it for further reads. This way, the actual thread writing into the cache is only the reader.
+
+The other method is to let the writer handle both writing into the DB and the cache. First into the DB (since it is the actual source of truth), then into the cache. This seems the most logical solution. We will discuss about this further.
+
+## Testing the write strategies under load
+
+The harder case is when every write does go through the right code, but reads and writes happen at the same time. To test that, I wrote `RaceDemo`, which runs 10 reader threads and 2 writer threads against the same product.
+
+The readers are customers loading the product page. Each one calls `getPrice()` in a loop as fast as it can, so most of their reads are cache hits, and right after the cache has been emptied some of them miss and run the 50 ms query. The writers stand in for a pricing job during a flash sale: each one changes the price, sleeps 5 to 30 ms, and does it again. Every new price is one higher than the last (101, 102, 103 and so on), so if the cache ends up holding 155, I know exactly which write it came from. All twelve are threads in one Java process, but that doesn't change anything important, because the race is between Postgres and Redis, which every server in a real deployment shares as well.
+
+The test runs in rounds. Each round starts with the correct price, 100, in both Postgres and Redis, which is the normal state of a busy product. Readers and writers then run together for 300 ms, which is about 20 price changes. Then the writers stop, but the readers carry on for another 200 ms, because real traffic doesn't stop when price changes do. Finally the program compares Redis with Postgres.
+
+```text
+0 ms                         300 ms                     500 ms
+|---- readers + writers -----|------ readers only ------|-> check
+price = 100 in Postgres      writers stop               Redis == Postgres?
+and in Redis
+```
+
+Why check at the end of the round rather than during it? While writes are happening, the cache is always a few milliseconds behind whatever you do, and that's fine. What matters is a cache that's still wrong once the writes have stopped, because then nothing will fix it: readers keep hitting the wrong price, a hit never goes back to the database, and only the TTL removes it, up to 60 seconds later. So a round counts as stale if Redis and Postgres still disagree once everything is quiet.
+
+There's one more detail worth knowing. Between the two steps of every write (the database part and the cache part) the code waits a random 0 to 20 ms, the same for every strategy. In real systems there is always some gap there, whether it's a network round trip to Redis, a GC pause or other work in the same request, and the pause makes that gap visible. To check that the pause wasn't creating the problem, I also ran the two delete strategies with it removed; those results are in the sections below.
+
+Each strategy ran for 20 rounds, and I ran each one twice:
+
+| Strategy        | What the writer does                             | Stale rounds (of 20), two runs | Reads per second |
+| --------------- | ------------------------------------------------ | ------------------------------ | ---------------- |
+| `delete-before` | delete from Redis, then update Postgres          | 20 / 20                        | about 11,500     |
+| `delete-after`  | update Postgres, then delete from Redis          | 17 / 15                        | about 11,900     |
+| `update-cache`  | update Postgres, then set the new price in Redis | 5 / 1                          | about 24,700     |
+| `write-through` | the same as `update-cache`, but with no TTL      | 1 / 3, and never expires       | about 24,500     |
+| `delete-twice`  | update, delete, wait 100 ms, delete again        | 0 / 0                          | about 16,700     |
+
+The rest of this section goes through them one at a time: what the code does, why someone would write it that way, how it went wrong, and who uses it in production.
+
+### Delete first, then update the database
+
+```java file="Shop.java"
+cacheDelete();                          // 1. throw away the cached price
+smallDelay();                           //    (the 0–20 ms gap)
+writePriceToDatabase(db, newPrice);     // 2. then update Postgres
+```
+
+This one feels safe when you write it. You're about to change the price, so you throw the old copy away first, and the next reader will fetch the new one. It was the worst strategy I measured, stale in 20 of 20 rounds in both runs.
+
+To see why, I wrote a slow-motion version of the test, `TraceDemo`, with one reader and one writer, which prints every step with a timestamp. In this run the writer's transaction does 10 ms of other work before committing, which is what a typical `@Transactional` method does anyway: some validation, another query, an audit row.
+
+```text
+   22.3 ms  writer  DEL cache                                  ← cache is now empty
+   23.0 ms  writer  transaction busy for 10 ms, not committed yet
+   24.8 ms  reader  84 cache hits, all returned price 100      ← before the DEL: correct
+   25.1 ms  reader  GET -> cache MISS                          ← the DEL caused this miss
+   25.2 ms  reader  SELECT price ... (slow query starts)       ← not committed yet, so Postgres still says 100
+   34.9 ms  writer  UPDATE price = 101, committed              ← too late for this reader
+   77.0 ms  reader  SELECT finished, Postgres returned 100
+   77.9 ms  reader  SET cache = 100                            ← the old price goes back into the cache
+  120.3 ms  reader  168 cache hits, all returned price 100
+
+Finally: Redis = 100, Postgres = 101   STALE for the next 60 s
+```
+
+The writer emptied the cache, but until its transaction commits, **every other connection still sees the old price in Postgres**, because uncommitted changes are invisible to everyone else. A reader that misses in that window reads 100, and by the time it writes 100 into Redis, the writer has already done its cache step. Nothing left in the writer's code is going to touch the cache again.
+
+How likely this is depends on how long the window between the delete and the commit is, and on how busy the key is. With one reader and a write that was only a single `UPDATE`, a gap of about 2 ms, the trace came out fine in 3 of 3 runs, because the reader happened to start its query just after the commit. With 10 ms of transaction work it was stale in 3 of 3. And with 10 readers asking non-stop, even the short window was enough: with the artificial pause removed from the race test, `delete-before` was still stale in 20 of 20 rounds, in both runs.
+
+Nobody recommends this order. Microsoft's guide to the [cache-aside pattern](https://learn.microsoft.com/azure/architecture/patterns/cache-aside) says to update the data store first and then invalidate the cache, and the older version of that guide gives this exact window as the reason. In practice it shows up by accident: through Spring's `@CacheEvict(beforeInvocation = true)`, or through a plain `@CacheEvict` on a `@Transactional` method whose eviction happens to run before the commit, which from the readers' point of view is the same as deleting first. The fix for that one is in the section on spotting it in production.
+
+### Update the database, then delete the cache
+
+```java file="Shop.java"
+writePriceToDatabase(db, newPrice);     // 1. update Postgres
+smallDelay();
+cacheDelete();                          // 2. then throw away the cached price
+```
+
+This is the standard advice, and it's what most cache-aside code does. The writer commits first, so the new price is already visible by the time the cache is emptied, and the next reader that misses will fetch it. It's how [Facebook's memcache](https://pdos.csail.mit.edu/6.824/papers/memcache-fb.pdf) works: their paper describes a web server that updates the database and then sends a delete to memcache, and they chose deleting over updating because a delete is idempotent, so it's safe to retry or repeat. Microsoft's guide recommends the same order.
+
+It was much better than deleting first, but it still went stale in 17 and 15 of 20 rounds (9 to 15 in earlier runs, and 12 and 14 with the artificial pause removed). The writer does everything in the right order. The problem is a reader that was already in the middle of its slow query when the price changed:
+
+```mermaid
+sequenceDiagram
+    participant R as Reader
+    participant W as Writer
+    participant C as Redis
+    participant DB as Postgres
+    R->>C: GET price
+    C-->>R: miss
+    R->>DB: SELECT price (50 ms)
+    Note over DB: the query sees 100
+    W->>DB: UPDATE price = 101, COMMIT
+    W->>C: DEL price (nothing there yet)
+    DB-->>R: 100
+    R->>C: SET price = 100
+    Note over C,DB: Redis 100, Postgres 101
+```
+
+Postgres gives a query the data as it was when the query started. So a reader whose 50 ms query began just before the commit gets the old price back, and it writes that into Redis after the writer's delete has already happened. The writer cleaned the cache too early, while a slow reader was still carrying the old price. The trace shows it happening. Here the cache starts out empty, so the reader is already mid-query when the price changes, and it was stale in 3 of 3 runs:
+
+```text
+    0.8 ms  reader  GET -> cache MISS
+    1.4 ms  reader  SELECT price ... (slow query starts)       ← Postgres hands back 100
+   22.4 ms  writer  UPDATE price = 101, committed
+   23.0 ms  writer  DEL cache                                  ← nothing to delete yet
+   53.5 ms  reader  SELECT finished, Postgres returned 100
+   54.4 ms  reader  SET cache = 100                            ← old price written AFTER the delete
+  122.5 ms  reader  291 cache hits, all returned price 100
+
+Finally: Redis = 100, Postgres = 101   STALE for the next 60 s
+```
+
+When the cache started out full instead, so that the reader wasn't mid-query at the moment of the write, the same strategy worked: the delete caused a fresh miss after the commit, and that reader cached 101.
+
+The race needs a miss and a write on the same key to overlap, which in my test happens constantly, because one key changes every 15 ms or so and every miss takes 50 ms. For any single key in a normal application it's rare, but across millions of keys it still happens every day. Facebook's paper calls this a stale set and fixes it with leases: on a miss, memcache gives the reader a token for that key, a delete cancels any outstanding token, and a `SET` that arrives with a cancelled token is rejected. The reader in the trace above would have had its token cancelled by the writer's `DEL`, and its old price would never have reached the cache. Redis has no leases built in, which is why teams using it reach for the strategies below, or for versions.
+
+### Update the cache instead of deleting it
+
+```java file="Shop.java"
+writePriceToDatabase(db, newPrice);     // 1. update Postgres
+smallDelay();
+cacheSet(newPrice);                     // 2. put the new price in Redis
+```
+
+If deleting the cache lets a slow reader sneak an old value back in, the obvious alternative is for the writer to put the new value in itself. Now the key is never missing, readers never miss, and so readers never write to Redis at all. AWS's ElastiCache documentation calls this write-through. I tested it in two forms: `update-cache`, which is exactly the code above with the normal 60 second TTL, and `write-through`, which is the same code with no TTL at all, so that every read is served from Redis and Postgres never sees a read. (In the stricter definition, write-through means the application writes to the cache and the cache writes to the database for you, the way DynamoDB's DAX does. Either way, the new value goes into the cache as part of the write.)
+
+The reader race is gone, but a different one takes its place. With two writers, nothing guarantees that the order in which they reach Redis is the order in which they committed in Postgres:
+
+```mermaid
+sequenceDiagram
+    participant A as Writer A
+    participant B as Writer B
+    participant C as Redis
+    participant DB as Postgres
+    A->>DB: UPDATE price = 157, COMMIT
+    Note over A: paused (GC, network)
+    B->>DB: UPDATE price = 158, COMMIT
+    B->>C: SET price = 158
+    A->>C: SET price = 157
+    Note over C,DB: Redis 157, Postgres 158
+```
+
+Postgres applied the updates in the order A, B, so it holds 158. Redis received them in the order B, A, so it holds 157, and nothing ever compares the two. This happened in 5 and 1 of 20 rounds with `update-cache` (2 to 11 in earlier runs), and in 1 and 3 of 20 with `write-through`. The difference between the two is what happens next. With a TTL, the wrong price disappears within 60 seconds. Without one, the program printed this:
+
+```text
+round  1: STALE  cache=114  database=115  (wrong FOREVER (no TTL))
+```
+
+Only the next price change overwrites it, and for a real product that could be days away. A `SET` that fails after the database commit, or the batch job from earlier, has the same permanent effect. AWS's caching best-practices page suggests putting a TTL on every key except the ones you update by write-through; this result is a good argument for keeping a long one on those too.
+
+One thing surprised me here. The usual advice is that deleting the cache is safer than updating it, yet in my test updating was stale less often than deleting after the write (5 and 1 against 17 and 15). That's down to the shape of this test: 10 readers and only 2 writers, with 50 ms misses, so the reader race had far more chances to happen than the writer race. With more writers, or faster reads, the balance would shift. The real arguments for deleting are different ones: a delete is idempotent and safe to retry, a stale value it lets through is cleaned up by the TTL, and the writer doesn't have to know how to build the cached value. Here the cached value is just a number the writer already has. If it were a whole product page assembled from several queries, every write would have to do that slow work, even for products nobody is looking at.
+
+Updating on write is common in systems where the cache is the main place reads come from. [DynamoDB Accelerator (DAX)](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DAX.consistency.html) is a write-through cache: writes go through DAX to DynamoDB, and DAX updates its item cache once DynamoDB has accepted them. Facebook's [TAO](https://www.usenix.org/system/files/conference/atc13/atc13-bronson.pdf), which caches the social graph, is write-through too, and it forwards all writes for a shard to a single leader cache, so one place sees them in order, which is exactly what my two independent writers lacked. Twitter's home timelines, as [described in 2013](https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/), were Redis lists that each new tweet was pushed into, one per follower, at write time. Sessions, feature flags, configuration and leaderboards follow the same idea: they're small, read on nearly every request, and need to be fast every time.
+
+### Delete it twice
+
+```java file="Shop.java"
+writePriceToDatabase(db, newPrice);
+smallDelay();
+cacheDelete();
+// A slow reader may have read the OLD price just before our write, and may put it back
+// into the cache after our delete. Wait longer than the slowest read, then delete again.
+Thread.sleep(100);
+cacheDelete();
+```
+
+If the problem with deleting after the write is a slow reader putting the old price back after the delete, the simplest fix is to delete again once that reader must have finished. The second delete runs 100 ms after the first, which is longer than the 50 ms query, so anything a slow reader put back in the meantime gets thrown away, and the next reader refills the cache from Postgres, which has the new price by then.
+
+```mermaid
+sequenceDiagram
+    participant R as Reader
+    participant W as Writer
+    participant C as Redis
+    participant DB as Postgres
+    R->>DB: SELECT price (sees 100)
+    W->>DB: UPDATE price = 101, COMMIT
+    W->>C: DEL price
+    R->>C: SET price = 100
+    Note over W: 100 ms later
+    W->>C: DEL price
+    R->>C: GET price (next request)
+    C-->>R: miss
+    R->>DB: SELECT price (sees 101)
+    R->>C: SET price = 101
+```
+
+It was stale in 0 of 20 rounds in every run I did, including the earlier ones. In my demo the writer simply sleeps for 100 ms inside the write, which made each write take about 115 ms; a real application would schedule the second delete in the background, with a delay queue or a scheduled task, so the request doesn't wait for it. It has two other costs. Each price change empties the cache twice, so it caused 7.1 slow queries per price change, against about 2.4 for a single delete. And it only protects against reads that are shorter than the delay: a reader stuck in a 2 second GC pause would still put an old price back after the second delete, and only the TTL would catch that.
+
+This is known as delayed double delete, usually with MySQL and Redis and a delay queue sending the second delete. The version described usually deletes before the update too, then waits a few hundred milliseconds and deletes again; the delayed delete is the part doing the work either way.&#x20;
+
+## What the delete strategies cost: half the reads
+
+Staleness wasn't the only difference between the strategies. The same runs also timed every read, and that gap was just as big:
+
+| Strategy        | Reads per second | Reads that ran the 50 ms query | Average read   | p99 read       |
+| --------------- | ---------------- | ------------------------------ | -------------- | -------------- |
+| `write-through` | 25,426 / 23,564  | 0                              | 0.41 / 0.43 ms | 1.30 / 1.42 ms |
+| `update-cache`  | 25,318 / 24,134  | 0                              | 0.40 / 0.43 ms | 1.29 / 1.39 ms |
+| `delete-before` | 12,813 / 10,199  | 1,010 / 990                    | 0.79 / 0.99 ms | 1.69 / 7.00 ms |
+| `delete-after`  | 12,127 / 11,711  | 990 / 984                      | 0.84 / 0.87 ms | 3.05 / 2.97 ms |
+| `delete-twice`  | 17,198 / 16,163  | 850 / 820                      | 0.71 / 0.73 ms | 2.19 / 2.30 ms |
+
+With the two update strategies, not a single read went to Postgres, because the writer keeps the key filled and every read is a 0.4 ms hit. With the delete strategies, fewer than 1% of reads went to Postgres, and yet they served half as many reads per second. Every price change empties the cache, and the two or three readers that arrive next all miss at the same moment and each wait 50 ms for their own copy of the same query. About 1,000 misses at 50 ms each is 50 seconds of waiting, out of the 100 seconds of reader time in each run (10 readers for 10 seconds). `delete-twice` only looks better than the other two delete strategies because its writers spent so long sleeping inside each write that they made far fewer price changes, about 115 per run instead of about 400.
+
+The p99 column is the interesting one, because it barely moves. The slow reads are less than 1% of all reads, so the 99th percentile still lands on a cache hit and looks healthy. If you only watch latency percentiles, you'll never see this. Reads per second, the count of slow reads, and the cache hit rate right after writes all show it clearly. A popular key that expires or gets deleted while lots of people are reading it is also how a cache stampede starts, which deserves a post of its own.
+
+So why isn't write-through the default everywhere, if it's both faster and, in this test, stale less often? Mostly because of what happens when something goes wrong. Its mistakes don't heal without a TTL, and it only works if every key is in the cache. In production keys go missing all the time, through Redis restarts, memory eviction or a newly created product, and a fallback that reads Postgres and fills the cache is cache-aside again, with all of its races.
+
+## The methods I didn't test
+
+The five strategies above are the ones you write yourself when an application talks to Redis and Postgres directly. A few other names come up whenever caching is discussed, so here's where they fit.
+
+Read-through is cache-aside where a library does the loading: you hand it a function that reads the database, and it calls that function on a miss. Caffeine's and Guava's `LoadingCache` work this way, and Spring's `@Cacheable` is very similar. The loader is still a reader that can be holding an old value, so it has the same race; only who writes the code changes.
+
+Write-behind, also called write-back, writes to the cache first and to the database later, often in batches, the way Hazelcast does with a `MapStore` and a `write-delay-seconds` above zero. It's common for counters like views and likes. Its failure is a lost write rather than a stale read, which needs a different demo. Refresh-ahead reloads a popular key in the background before it expires, as Caffeine's `refreshAfterWrite` does, and it's mostly an answer to cache stampedes.
+
+Two stronger fixes for the races above I'm describing from published designs rather than measuring. A version check stores a version, or the row's `updated_at`, next to the cached value, and only writes to the cache if the new version is higher, in a small Lua script so the check and the write are one step inside Redis. That stops the writer race, but not the slow reader in `delete-after`, because after a delete there's nothing left in the cache to compare against. To close that gap the delete has to leave something behind, like Facebook's lease tokens or Uber's invalidation markers.
+
+Change data capture removes the forgotten write path instead. A separate process reads the database's log of committed changes and invalidates the keys for every change, however it was made, including the batch job and the admin's SQL. Facebook's memcache does this with daemons called mcsqueal, Alibaba's [Canal](https://github.com/alibaba/canal) lists refreshing caches as one of its uses for the MySQL binlog, and for Postgres, Debezium can stream the write-ahead log to Kafka, where a small consumer deletes the matching keys.
+
+## Which method, and who uses it
+
+Here's everything from this post in one place:
+
+| Method                                    | What happens on a write                                              | Who uses it, or for what                                                                                       | Measured here                                   |
+| ----------------------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Cache-aside, delete after the write       | Update the database, then delete the key; the next reader refills it | Facebook memcache (with leases), Microsoft's recommended order, most Redis-in-front-of-SQL code                | Yes: 15–17 of 20 stale                          |
+| Delete before the write                   | Delete the key, then update the database                             | Nobody on purpose. Spring's `@CacheEvict(beforeInvocation = true)`, or an eviction that runs before the commit | Yes: 20 of 20 stale                             |
+| Delayed double delete                     | Delete after the write, then again after a delay                     | Common in MySQL and Redis setups, especially in China (延时双删)                                                   | Yes: 0 of 20 stale                              |
+| Update the cache on write (write-through) | Update the database, then set the new value                          | DynamoDB DAX, Facebook TAO, Twitter's timelines, sessions, feature flags, leaderboards                         | Yes: 1–5 of 20 stale, and forever without a TTL |
+| Write-around with a TTL                   | Update only the database; the TTL expires the old value              | Data where a minute of staleness is fine, like descriptions or review counts                                   | Yes: the forgotten write                        |
+| Read-through                              | Read side: the cache library loads on a miss                         | Caffeine and Guava `LoadingCache`, Spring `@Cacheable`, DAX reads                                              | No: the same race as cache-aside                |
+| Write-behind                              | Write to the cache, flushed to the database later                    | Hazelcast `MapStore` with a write delay, view and like counters                                                | No: it loses writes rather than going stale     |
+| Refresh-ahead                             | Read side: reload a key before it expires                            | Caffeine `refreshAfterWrite`                                                                                   | No: it belongs to cache stampedes               |
+| Versions, leases and markers              | Reject a cache write that's older than what's known                  | Facebook's leases, Uber's CacheFront                                                                           | No                                              |
+| Change data capture                       | A log reader invalidates keys for every commit                       | Facebook's mcsqueal, Uber's Flux, Alibaba's Canal, Debezium                                                    | No                                              |
+
+## Which method fits which data
+
+There's no single best method, and the results above show why: the strategy that served the most reads was also the one whose mistakes lasted forever. In practice the choice comes down to three questions. How long can a wrong value be shown before it matters? How hot is the key, and how expensive is a miss? And who writes the data: only your own service, or also batch jobs, scripts and other services? Here's how I'd match them up, based on what I measured and on how the companies above use each method. The numbers are from this post; the rows without numbers are the methods I didn't test.
+
+| Your data                                                                                                                                | Method                                                                             | Why it fits                                                                                                                                           | What to watch                                                                                                                              |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Read far more often than written, built by a slow query, and a few seconds of staleness is fine: product pages, user profiles, a catalog | Cache-aside: update the database, then delete, with a TTL                          | The simplest to get right. Mistakes heal within the TTL, deletes are safe to retry, and the writer doesn't need to know how to build the cached value | A burst of misses after every write (half the reads per second here), and a slow reader can still put an old value back (15–17 of 20 here) |
+| The same, but the key is hot and changes often: a flash-sale product, a trending post                                                    | Cache-aside with a delayed second delete, or versions with markers                 | Closes the slow-reader race (0 of 20 here with the second delete)                                                                                     | More misses per write, and the delay must be longer than your slowest read                                                                 |
+| Small, read on nearly every request, and the writer already has the new value: feature flags, configuration, sessions, leaderboards      | Update the cache on write (write-through), with a version check and a long TTL     | No misses, twice the reads per second here, and no read load on the database                                                                          | Writers finishing out of order (1–5 of 20 here), and without a TTL a mistake stays forever                                                 |
+| Being minutes behind is fine, and many different jobs write it: descriptions, review counts, recommendations                             | Write-around: a TTL and no invalidation at all                                     | No cache code in any write path, so nothing to forget                                                                                                 | Every reader sees the old value for up to a full TTL after each change                                                                     |
+| Lookups inside one service where you want the loading code in one place: reference data, permissions                                     | Read-through, for example Caffeine's `LoadingCache`                                | Callers just ask the cache, and the miss logic lives in one place                                                                                     | The same race as cache-aside, and an in-process copy on each server can disagree with the others                                           |
+| Written by many services, scripts and batch jobs, at a large scale                                                                       | Change data capture invalidation, plus versions and a TTL, as Uber and Facebook do | Catches every write, however it was made                                                                                                              | A pipeline to run and monitor, and invalidation is only as fast as that pipeline                                                           |
+| Write-heavy counters where losing a few updates is acceptable: views, likes                                                              | Write-behind                                                                       | Turns thousands of small writes into a few batched ones                                                                                               | Writes that haven't been flushed yet are lost if the cache dies                                                                            |
+| An expensive value on a hot key that must never be missing: a home page, a top-products list                                             | Refresh-ahead                                                                      | Readers never wait for a miss                                                                                                                         | It keeps refreshing keys nobody reads any more                                                                                             |
+| Money and stock: the price you charge, the stock you decrement                                                                           | No cache: read the database inside the transaction                                 | A stale page is annoying; a stale charge is a real bug                                                                                                | One database read at checkout                                                                                                              |
+
+If you're not sure, start with the first row. It's the easiest to get right, every mistake it makes heals within the TTL, and you can add a delayed second delete or versions later for the few keys that turn out to be hot. Two things from this post I wouldn't do anywhere: deleting the cache before the database update, which was stale in every single round, and updating the cache with no TTL at all, which turns a rare race into a wrong value that never goes away.
+
+## How Uber puts it together
+
+Uber has written two posts about CacheFront, the Redis cache in front of their Docstore database, one [from 2024](https://www.uber.com/us/en/blog/how-uber-serves-over-40-million-reads-per-second-using-an-integrated-cache/) and one [from 2025](https://www.uber.com/us/en/blog/how-uber-serves-over-150-million-reads/), and almost every part of the design answers one of the failures in this post.
+
+Reads are cache-aside. Invalidation comes from Flux, their change data capture service, which reads MySQL's binlog, so writes that bypass the application are caught too. Cache writes go through a Lua script that only stores a row if its timestamp in MySQL, which they treat as its version, is newer than the cached one; that stops writers finishing out of order. The 2025 post adds invalidation from the write path, replaces cached entries with invalidation markers instead of deleting them, and uses timestamps generated by the database so that markers and fills can be compared, which, as I understand it, is what stops a slow reader from putting an older row back. The default TTL is 5 minutes, and they say plainly that staleness is always bounded by the TTL, and that Flux only helps to shorten it. And they measure it: the first post describes a Compare Cache mode that reads from both the cache and the database and found the cache 99.99% consistent, and the second a Cache Inspector that compares the binlog with what's cached a minute later and reports how many entries are stale.
+
+Put side by side with this post, that's change data capture for the forgotten write path, versions for writers finishing out of order, markers for the slow reader, the TTL as the upper bound for everything else, and a comparison job so you know how stale you really are.
+
+## How to spot it in production
+
+A stale cache doesn't produce errors. Every request succeeds, every response is a 200, and the only symptom is a customer, or a support ticket, saying the price is wrong. So you have to look for it on purpose.
+
+The most direct way is to sample and compare: a small background job that reads a few random keys from Redis and the same rows from the database, and counts how many disagree. That's what Uber's Compare Cache and Cache Inspector do at scale, and it's the only way to put a number on how stale your cache really is.
+
+Keys without a TTL are worth finding too. You can walk through them with `redis-cli --scan --pattern 'product:*'` (use `--scan` rather than `KEYS`, which blocks Redis while it runs) and check each one with `TTL`. A result of `-1` means that key will never heal on its own.
+
+The cache hit rate around writes shows the cost side. A dip right after each burst of writes is the miss storm from the throughput table, and it's often the first sign that a hot key is being invalidated too often.
+
+And check where your cache deletes run relative to your transactions. In Spring, a `@CacheEvict` on a `@Transactional` method may evict before the commit, depending on which of the two annotations Spring applies first, which quietly turns `delete-after` into `delete-before`. Spring's `TransactionAwareCacheDecorator`, which `RedisCacheManager` turns on with `transactionAware()`, holds evictions and puts back until the transaction has committed successfully.
+
+## Fixes, and what each one costs
+
+| Fix                                       | What it buys you                                                                     | What it costs                                                                                                                                                   |
+| ----------------------------------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Always set a TTL                          | An upper bound on every stale value, including from write paths you don't know about | A shorter TTL means more misses and more database load. Pick it by how long a wrong value is acceptable: seconds for prices and stock, minutes for descriptions |
+| Update the database first, then delete    | Avoids the worst strategy measured (20 of 20)                                        | Still stale when a slow reader overlaps the write (15–17 of 20 here), and every write causes a burst of misses                                                  |
+| Delete again after a delay                | 0 of 20 here                                                                         | A background job or delay queue, more misses per write, and it only covers reads shorter than the delay                                                         |
+| Update the cache on write (write-through) | Twice the reads per second here, and no read load on the database                    | Writers can race each other, the writer has to build the cached value, and without a TTL mistakes are permanent                                                 |
+| Version check in a Lua script             | An older value can't overwrite a newer one                                           | A version column and a small script, plus a marker instead of a plain delete to stop the slow reader                                                            |
+| Change data capture                       | Catches every write, including SQL, batch jobs and other services                    | A pipeline to run and monitor, for example Debezium, Kafka and a consumer                                                                                       |
+| Don't make decisions from the cache       | A stale page is annoying; a stale charge is a real problem                           | One database read at checkout                                                                                                                                   |
+
+The last row deserves a sentence of its own. Show the cached price on the product page, but read the price from Postgres inside the checkout transaction. However careful you are with the cache, a displayed price that's a few seconds old is acceptable, but a charged price that's a few seconds old isn't.
+
+## Takeaways
+
+* A cache is a second copy of your data, and with cache-aside, readers write that copy too. No ordering of "update the database" and "touch the cache" is race-free on its own.
+* Always set a TTL. It's the only protection that covers every cause, including the write paths you don't know about.
+* With cache-aside, update the database first, then delete the cache entry, and delete it again a little later, or use versions and markers the way Facebook and Uber do.
+* Write-through gives the fastest reads and takes the read load off the database, but writers can still leave an old value behind. Keep a version check and a TTL as a safety net.
+* Measure it: sample keys and compare them with the database, and watch reads per second and the hit rate after writes, not just p99.
+* Never make a decision that has to be correct, like charging a customer, from a cached value.
+
+> \[!NOTE] Caveats
+> The write rate on one key (every 15 ms or so) and the 50 ms read are deliberately extreme, so the races show up within seconds. The numbers show which strategies can fail and why, not how often they will in your system. The 0–20 ms pause between a write's two steps is artificial but the same for every strategy; with it removed, `delete-before` was still stale in 20 of 20 rounds and `delete-after` in 12 and 14. Readers and writers are threads in one process; on separate servers the race is the same, because it happens between Postgres and Redis, which every server shares.

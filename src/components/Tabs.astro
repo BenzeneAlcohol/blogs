@@ -1,0 +1,56 @@
+---
+// A row of tabs. Put <Tab> components inside; give all of them the same `group`.
+//
+//   <Tabs>
+//     <Tab group="strategy" label="delete-before" checked> ...markdown... </Tab>
+//     <Tab group="strategy" label="delete-after"> ...markdown... </Tab>
+//   </Tabs>
+//
+// Pure CSS (radio buttons), so it works without JavaScript.
+---
+
+<div class="tabs">
+  <slot />
+</div>
+
+<style is:global>
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    margin: 1.75rem 0;
+    border: 1px solid var(--border);
+    border-radius: 0.5rem;
+  }
+  .tab-radio {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .tab-label {
+    order: 0;
+    cursor: pointer;
+    padding: 0.6rem 1rem;
+    font-size: 0.9rem;
+    color: var(--muted-foreground);
+    border-bottom: 2px solid transparent;
+  }
+  .tab-panel {
+    order: 1;
+    display: none;
+    width: 100%;
+    padding: 0 1.25rem;
+    border-top: 1px solid var(--border);
+  }
+  .tab-radio:checked + .tab-label {
+    color: var(--accent);
+    font-weight: 600;
+    border-bottom-color: var(--accent);
+  }
+  .tab-radio:checked + .tab-label + .tab-panel {
+    display: block;
+  }
+  .tab-radio:focus-visible + .tab-label {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+</style>
