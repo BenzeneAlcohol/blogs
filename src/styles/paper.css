@@ -1,0 +1,77 @@
+/*
+ * What the home page and the post pages share: colours, fonts, labels, titles and links.
+ * Page-specific styles are in home.css and post.css.
+ *
+ * PaperLayout.astro puts the "paper" class on <html>. Every rule is inside that class, so
+ * the other pages (post list, tags, archives, about, search) keep the theme's look.
+ *
+ * Fonts: Literata for reading, Fira Code for labels and code, Inter for everything else.
+ * All text colours have a contrast of at least 4.5:1 on the colours they sit on.
+ */
+html.paper {
+  /* ===== Colours and sizes ===== */
+  --background: #fbf8f1; /* warm paper */
+  --panel: #f6f2e8; /* code blocks and callouts */
+  --muted: #ece7da;
+  --border: #ddd6c6;
+  --foreground: #211f1a;
+  --prose-body: #36332c;
+  --muted-foreground: #676256;
+  --accent: #2f4bb0;
+  --accent-foreground: #ffffff;
+
+  --measure: 44rem; /* width of the text. In posts, tables, code and diagrams may be wider */
+  --reading-size: 1.1667rem; /* 17.5px */
+
+  &[data-theme="dark"] {
+    --background: #171612;
+    --panel: #201e19;
+    --muted: #2e2b24;
+    --border: #3a362d;
+    --foreground: #ede8dc;
+    --prose-body: #d2ccbe;
+    --muted-foreground: #a59f90;
+    --accent: #9db2ff;
+    --accent-foreground: #171612;
+  }
+
+  @media (max-width: 40rem) {
+    --reading-size: 1.1rem; /* 16.5px */
+  }
+
+  /* ===== Small labels ===== */
+  .post-series,
+  .post-meta dt,
+  .toc-label,
+  #back-button,
+  .home-label,
+  .home-posts time,
+  #all-posts {
+    font-family: var(--font-fira-code);
+    font-size: 0.8rem;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted-foreground);
+  }
+
+  /* ===== Page titles ===== */
+  .post-title,
+  .home-title {
+    font-family: var(--font-literata);
+    font-size: clamp(1.9rem, 1.4rem + 2.4vw, 2.8rem);
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.015em;
+    text-wrap: balance;
+  }
+
+  /* ===== Links inside text ===== */
+  #article a:not(.heading-link),
+  #hero p a {
+    text-decoration: underline;
+    text-decoration-color: var(--accent);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+  }
+}

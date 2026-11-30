@@ -78,7 +78,7 @@ mvn -q compile exec:java -Dexec.mainClass=demo.Watcher    # terminal 1: leave it
 docker compose exec postgres psql -U demo -d demo        # terminal 2: change something
 ```
 
-!\[The watcher started in a terminal, printing "Watching for changes. Make one in psql..."]\(/S-1.png)
+![The watcher started in a terminal, printing "Watching for changes. Make one in psql..."](/images/posts/capture-data-change-using-postgres-wal/S-1.png)
 
 My application is waiting for changes to be captured.
 
@@ -88,9 +88,9 @@ In the other terminal, I have SQL running. I go ahead and write:
 UPDATE products SET price = 102 WHERE id = 1;
 ```
 
-!\[psql running UPDATE products SET price = 102 WHERE id = 1, which reports UPDATE 1]\(/S-2.png)
+![psql running UPDATE products SET price = 102 WHERE id = 1, which reports UPDATE 1](/images/posts/capture-data-change-using-postgres-wal/S-2.png)
 
-!\[The watcher printing BEGIN 768, the UPDATE of the coffee mug's row, and COMMIT 768 with its WAL position]\(/S-3.png)
+![The watcher printing BEGIN 768, the UPDATE of the coffee mug's row, and COMMIT 768 with its WAL position](/images/posts/capture-data-change-using-postgres-wal/S-3.png)
 
 In my application terminal, I can see this change got captured. What I do with this must be handled in my application, but for now we see that this change has been captured.&#x20;
 

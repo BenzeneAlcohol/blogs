@@ -1,0 +1,29 @@
+---
+// The layout for pages with the warm paper look: the home page and the post pages.
+// The shared styles are in src/styles/paper.css. `pageClass` turns on the page's own
+// styles as well (home.css or post.css), which the page or its layout imports.
+import type { ComponentProps } from "astro/types";
+import { Font } from "astro:assets";
+import Layout from "./Layout.astro";
+import "@/styles/paper.css";
+
+type Props = Omit<ComponentProps<typeof Layout>, "htmlClass"> & {
+  pageClass: "home-page" | "post-page";
+};
+
+const { pageClass, ...layoutProps } = Astro.props;
+---
+
+<Layout {...layoutProps} htmlClass={`paper ${pageClass}`}>
+  <Fragment slot="head">
+    <!-- Literata for reading, Fira Code for labels and code -->
+    <Font
+      cssVariable="--font-literata"
+      preload={[{ subset: "latin", weight: 400, style: "normal" }]}
+    />
+    <Font cssVariable="--font-fira-code" />
+    <slot name="head" />
+  </Fragment>
+
+  <slot />
+</Layout>

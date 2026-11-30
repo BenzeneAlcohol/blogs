@@ -51,6 +51,14 @@ export default config({
 
         content: fields.mdx({
           label: "Content",
+          // Images live in public/images/posts/<slug>/. Keystatic only recognises images it finds
+          // there: on save, it turns any other image into plain text (!\[...]\(...)).
+          options: {
+            image: {
+              directory: "public/images/posts",
+              publicPath: "/images/posts/",
+            },
+          },
           components: {
             // <Tabs> holds <Tab>s; see src/components/Tabs.astro
             Tabs: repeating({

@@ -61,7 +61,11 @@ export default defineConfig({
     // ```mermaid blocks are left as plain text; src/custom/BodyEnd.astro turns them into diagrams.
     syntaxHighlight: { type: "shiki", excludeLangs: ["mermaid"] },
     shikiConfig: {
-      themes: { light: "min-light", dark: "night-owl" },
+      // Chosen for contrast: code comments stay readable on the post pages' panel colour.
+      themes: {
+        light: "github-light-high-contrast",
+        dark: "github-dark-default",
+      },
       defaultColor: false,
       wrap: false,
       transformers: [
@@ -94,6 +98,25 @@ export default defineConfig({
       weights: [300, 400, 500, 600, 700],
       styles: ["normal", "italic"],
       formats: ["woff", "ttf"],
+    },
+    // The next two are only loaded on the home page and the post pages (PaperLayout.astro).
+    // Reading font: a serif for titles, headings and paragraphs.
+    {
+      name: "Literata",
+      cssVariable: "--font-literata",
+      provider: fontProviders.google(),
+      fallbacks: ["serif"],
+      weights: [400, 600, 700],
+      styles: ["normal", "italic"],
+    },
+    // Small labels, and code in posts.
+    {
+      name: "Fira Code",
+      cssVariable: "--font-fira-code",
+      provider: fontProviders.google(),
+      fallbacks: ["monospace"],
+      weights: [400, 500, 600],
+      styles: ["normal"],
     },
   ],
   env: {

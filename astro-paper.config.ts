@@ -6,7 +6,7 @@ export default defineAstroPaperConfig({
     title: "Production Failures, Measured",
     description:
       "Small Java experiments that break the way production systems break: connection pools, caches, rate limiters, queues. Run it, measure it, understand it.",
-    author: "Your Name", // TODO
+    author: "Muthukumar",
     profile: "https://example.com/about",
     ogImage: "default-og.jpg",
     lang: "en",
@@ -29,7 +29,7 @@ export default defineAstroPaperConfig({
     toc: true,
   },
   socials: [
-    { name: "github", url: "https://github.com/your-username" }, // TODO
+    { name: "github", url: "https://github.com/BenzeneAlcohol" },
   ],
   shareLinks: [
     { name: "x", url: "https://x.com/intent/post?url=" },

@@ -28,11 +28,38 @@
   async function drawDiagrams() {
     if (diagrams.length === 0) return;
     const { default: mermaid } = await import("mermaid");
-    const dark = document.documentElement.dataset.theme === "dark";
+    // Mermaid measures the labels to size the boxes, so the text font must be ready first.
+    await document.fonts.ready;
+    // Use the page's own colours and text font, so diagrams match the page around them.
+    const page = getComputedStyle(document.documentElement);
+    const background = page.getPropertyValue("--background").trim();
+    const text = page.getPropertyValue("--foreground").trim();
+    const line = page.getPropertyValue("--muted-foreground").trim();
+    const box = page.getPropertyValue("--muted").trim();
+    const fontFamily = getComputedStyle(document.body).fontFamily;
     mermaid.initialize({
       startOnLoad: false,
       securityLevel: "strict",
-      theme: dark ? "dark" : "default",
+      theme: "base",
+      fontFamily,
+      themeVariables: {
+        darkMode: document.documentElement.dataset.theme === "dark",
+        fontFamily,
+        background,
+        primaryColor: box,
+        primaryTextColor: text,
+        primaryBorderColor: line,
+        lineColor: line,
+        textColor: text,
+        edgeLabelBackground: background,
+        noteBkgColor: background,
+        noteTextColor: text,
+        noteBorderColor: line,
+        clusterBkg: background, // group boxes: an outline, not mermaid's default blue
+        clusterBorder: line,
+        useGradient: false,
+        dropShadow: "none", // the default grey shadow looks like a glow in dark mode
+      },
     });
     for (const diagram of diagrams) {
       renderCount = renderCount + 1;

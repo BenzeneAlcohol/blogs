@@ -13,6 +13,8 @@ type Props = {
   description?: string;
   ogImage?: string;
   canonicalURL?: string;
+  /** Extra class for <html>, so one kind of page can have its own styles. */
+  htmlClass?: string;
 };
 
 const { site } = config;
@@ -22,6 +24,7 @@ const {
   description = site.description,
   ogImage = resolveDefaultOgImagePath(config),
   canonicalURL = new URL(Astro.url.pathname, Astro.site).href,
+  htmlClass,
 } = Astro.props;
 
 const socialImageURL = new URL(ogImage, Astro.site ?? Astro.url);
@@ -32,7 +35,7 @@ const rssHref = getAssetPath("rss.xml");
 <html
   dir={site.dir ?? "ltr"}
   lang={Astro.currentLocale ?? site.lang}
-  class="overflow-y-scroll motion-safe:scroll-smooth"
+  class:list={["overflow-y-scroll motion-safe:scroll-smooth", htmlClass]}
 >
   <head>
     <meta charset="UTF-8" />

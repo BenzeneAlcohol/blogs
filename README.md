@@ -34,13 +34,14 @@ With `corepack pnpm@10 dev` running, open **http://localhost:4321/keystatic**. P
 
 - It edits the same `.mdx` files in `src/content/posts/`, so you can switch between Keystatic and VS Code at any time.
 - **The first save of a post reformats the whole file** (YAML quoting, `*` instead of `-` for lists, aligned tables, `\[!TIP]` in callouts). It's cosmetic: a test save of the stale-cache post gave a rendered page identical to the original.
+- **Images** go in `public/images/posts/<slug>/` and are written as `![description](/images/posts/<slug>/name.png)`. Images added in the editor are saved there automatically. Keystatic doesn't recognise an image stored anywhere else: the next save turns it into plain text, `!\[...]\(...)`.
 - Mermaid diagrams appear as code in the editor; check the drawn result on the real page.
 - Keystatic only runs with `dev`. `build` leaves it out (see `isDevServer` in `astro.config.ts`), so the published site stays plain static files.
 - Which fields the editor shows: `keystatic.config.ts`. New front matter fields need adding in both that file and `src/content.config.ts`.
 
 If a dev or preview server was started in the background (for example by a script), stop it with `npx astro dev stop` or `npx astro preview stop`. One you started in your own terminal stops with Ctrl+C.
 
-What's customised compared with the theme: `astro-paper.config.ts`, `astro.config.ts` (Mermaid), `src/content.config.ts` (series fields), `src/pages/posts/[...slug]/index.astro` (series line), `src/components/Tab(s).astro`, `src/custom/BodyEnd.astro` (Mermaid script), `src/components/Header.astro` (smaller title on phones), `src/pages/index.astro` (home text), `src/content/pages/about.md`, `keystatic.config.ts` (editor), `src/content.config.ts` (dates accept text, for Keystatic).
+What's customised compared with the theme: `astro-paper.config.ts`, `astro.config.ts` (Mermaid, fonts, code colours), `src/content.config.ts` (series fields), `src/pages/posts/[...slug]/index.astro` (header with series, date, reading time and topics), `src/components/Tab(s).astro`, `src/custom/BodyEnd.astro` (Mermaid script, with the page's own colours), `src/layouts/PaperLayout.astro` (the layout for the home page and the post pages; loads their fonts and puts the `paper` class on `<html>`), `src/styles/paper.css` (what those pages share: colours, fonts, labels, titles, links), `src/styles/home.css` and `src/styles/post.css` (styles for just one of them), `src/utils/getReadingTime.ts`, `src/components/Header.astro` (smaller title on phones), `src/pages/index.astro` (home text and layout), `src/content/pages/about.md`, `keystatic.config.ts` (editor, and where images are stored), `src/content.config.ts` (dates accept text, for Keystatic).
 
 ---
 

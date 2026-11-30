@@ -5,7 +5,9 @@ import Header from "@/components/Header.astro";
 import Footer from "@/components/Footer.astro";
 import Datetime from "@/components/Datetime.astro";
 import Tag from "@/components/Tag.astro";
+import { getRelativeLocaleUrl } from "astro:i18n";
 import { getPostSlug, getPostUrl } from "@/utils/getPostPaths";
+import { getReadingTime } from "@/utils/getReadingTime";
 import { getSortedPosts } from "@/utils/getSortedPosts";
 import { slugifyStr } from "@/utils/slugify";
 import { toTransitionName } from "@/utils/toTransitionName";
@@ -82,6 +84,7 @@ const {
 
 const { Content, headings } = await render(post);
 const tocHeadings = config.features.toc && !hideToc ? headings : [];
+const readingTime = getReadingTime(post.body);
 
 let ogImageUrl: string | undefined;
 
@@ -121,36 +124,56 @@ const ogImage = ogImageUrl
     class:list={["app-layout", { "mt-8": !config.features.showBackButton }]}
     data-pagefind-body
   >
-    {
-      series && (
-        <p class="text-muted-foreground mb-2 text-sm font-medium tracking-wide uppercase">
-          Series: {series}
-          {seriesPart && <span> · Part {seriesPart}</span>}
-        </p>
-      )
-    }
-    <h1
-      style={{ viewTransitionName: toTransitionName(post.id) }}
-      class="text-accent inline-block text-2xl font-bold sm:text-3xl"
-    >
-      {title}
-    </h1>
-
-    <div class="my-2 flex items-center gap-2">
-      <Datetime {pubDatetime} {modDatetime} {timezone} size="lg" />
-      <span
-        aria-hidden="true"
-        class:list={[
-          "text-muted-foreground max-sm:hidden",
-          { hidden: !config.features.editPost?.enabled || hideEditPost },
-        ]}
+    {/* The look of everything below is in src/styles/paper.css and post.css */}
+    <header class="post-head">
+      {
+        series && (
+          <p class="post-series">
+            {series}
+            {seriesPart && <span> · Part {seriesPart}</span>}
+          </p>
+        )
+      }
+      <h1
+        style={{ viewTransitionName: toTransitionName(post.id) }}
+        class="post-title"
       >
-        |
-      </span>
-      <EditPost {hideEditPost} {post} class="max-sm:hidden" />
-    </div>
+        {title}
+      </h1>
 
-    <div class="post-body mt-8">
+      <dl class="post-meta" data-pagefind-ignore>
+        <div>
+          <dt>Date</dt>
+          <dd><Datetime {pubDatetime} {modDatetime} {timezone} /></dd>
+        </div>
+        <div>
+          <dt>Reading time</dt>
+          <dd>{readingTime} min</dd>
+        </div>
+        {
+          tags.length > 0 && (
+            <div class="post-topics">
+              <dt>Topics</dt>
+              <dd>
+                {tags.map(tag => (
+                  <a
+                    href={getRelativeLocaleUrl(
+                      locale,
+                      `tags/${slugifyStr(tag)}/`
+                    )}
+                  >
+                    {tag}
+                  </a>
+                ))}
+              </dd>
+            </div>
+          )
+        }
+      </dl>
+      <EditPost {hideEditPost} {post} class="max-sm:hidden" />
+    </header>
+
+    <div class="post-body">
       <PostToc headings={tocHeadings} />
       <article
         id="article"
@@ -165,32 +188,34 @@ const ogImage = ogImageUrl
       </article>
     </div>
 
-    <hr class="my-8 border-dashed" />
+    <div class="post-foot">
+      <hr class="my-8" />
 
-    <BackToTopButton headings={tocHeadings} />
+      <BackToTopButton headings={tocHeadings} />
 
-    <div class="sm:my-8 sm:flex sm:items-start sm:justify-between sm:gap-8">
-      <div class="mt-4 mb-8 flex items-start justify-between gap-4 sm:my-0">
-        <ul class="flex flex-wrap gap-4">
-          {
-            tags.map(tag => (
-              <Tag tag={slugifyStr(tag)} tagName={tag} size="sm" />
-            ))
-          }
-        </ul>
-        <EditPost class="flex-none sm:hidden" {hideEditPost} {post} />
+      <div class="sm:my-8 sm:flex sm:items-start sm:justify-between sm:gap-8">
+        <div class="mt-4 mb-8 flex items-start justify-between gap-4 sm:my-0">
+          <ul class="flex flex-wrap gap-4">
+            {
+              tags.map(tag => (
+                <Tag tag={slugifyStr(tag)} tagName={tag} size="sm" />
+              ))
+            }
+          </ul>
+          <EditPost class="flex-none sm:hidden" {hideEditPost} {post} />
+        </div>
+
+        <ShareLinks />
       </div>
 
-      <ShareLinks />
+      <div data-pagefind-ignore>
+        <PostEnd {post} />
+      </div>
+
+      <hr class="my-8" />
+
+      <AdjacentPostNav {prevPost} {nextPost} />
     </div>
-
-    <div data-pagefind-ignore>
-      <PostEnd {post} />
-    </div>
-
-    <hr class="my-8 border-dashed" />
-
-    <AdjacentPostNav {prevPost} {nextPost} />
   </main>
   <Footer />
 </PostLayout>
