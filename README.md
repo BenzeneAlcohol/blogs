@@ -1,4 +1,4 @@
-# Production Failures, Measured (blog)
+# Learning to develop systems (blog)
 
 Built on [AstroPaper](https://github.com/satnaing/astro-paper) v7.2.1. The theme's original README follows below.
 
@@ -47,7 +47,6 @@ What's customised compared with the theme: `astro-paper.config.ts`, `astro.confi
 
 # AstroPaper 📄
 
-![AstroPaper](public/default-og.jpg)
 [![Figma](https://img.shields.io/badge/Figma-F24E1E?style=for-the-badge&logo=figma&logoColor=white)](https://www.figma.com/community/file/1356898632249991861)
 ![Typescript](https://img.shields.io/badge/TypeScript-007ACC?style=for-the-badge&logo=typescript&logoColor=white)
 ![GitHub](https://img.shields.io/github/license/satnaing/astro-paper?color=%232F3741&style=for-the-badge)

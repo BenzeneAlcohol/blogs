@@ -7,7 +7,7 @@ import { repeating, wrapper } from "@keystatic/core/content-components";
 export default config({
   storage: { kind: "local" },
   ui: {
-    brand: { name: "Production Failures, Measured" },
+    brand: { name: "Learning to develop systems" },
   },
   collections: {
     posts: collection({
