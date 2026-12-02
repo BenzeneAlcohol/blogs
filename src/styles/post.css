@@ -1,6 +1,6 @@
 /*
- * Post pages only. The colours, fonts, labels, titles and links they share with the home
- * page are in paper.css. Every rule is inside the "post-page" class (see PaperLayout.astro).
+ * Post pages only (the "post-page" class on <html>). What they share with the other pages
+ * is in paper.css, and the colours are in theme.css.
  */
 html.post-page {
   /* ===== Above the article ===== */
@@ -9,10 +9,6 @@ html.post-page {
     height: 2px;
   }
 
-  /* Line the back link up with the text (2rem = the side padding of .app-layout) */
-  div:has(> #back-button) {
-    max-width: calc(var(--measure) + 2rem);
-  }
   #back-button svg {
     width: 1.1rem;
     height: 1.1rem;
@@ -70,10 +66,6 @@ html.post-page {
   /* ===== The article ===== */
   #article {
     max-width: none;
-    font-family: var(--font-literata);
-    font-size: var(--reading-size);
-    line-height: 1.7;
-
     /* Text stays in a narrow column in the middle... */
     > * {
       max-width: var(--measure);
@@ -91,62 +83,9 @@ html.post-page {
     ) {
       max-width: none;
     }
-
-    :is(h2, h3, h4) {
-      font-family: var(--font-literata);
-      font-style: normal;
-      font-weight: 600;
-      line-height: 1.3;
-      letter-spacing: -0.01em;
-      text-wrap: balance;
-    }
-    /* A thin line starts each section */
-    h2 {
-      margin-block: 2.2em 0.8em;
-      padding-top: 1.1em;
-      border-top: 1px solid var(--border);
-      font-size: 1.5em;
-    }
-    h3 {
-      margin-block: 2em 0.6em;
-      font-size: 1.2em;
-    }
-    h4 {
-      font-size: 1.05em;
-    }
-
-    .heading-link {
-      color: var(--accent);
-    }
-    li::marker {
-      color: var(--muted-foreground);
-    }
-    img {
-      border-radius: 4px;
-    }
-    blockquote {
-      border-inline-start: 2px solid var(--accent);
-      color: var(--prose-body);
-      opacity: 1;
-    }
   }
 
   /* ===== Code ===== */
-  #article :is(pre, code) {
-    font-family: var(--font-fira-code);
-    /* Show != and -> as typed, not joined into one symbol */
-    font-variant-ligatures: none;
-  }
-  #article :not(pre) > code {
-    padding: 0.12em 0.35em;
-    border-radius: 3px;
-    background: var(--muted);
-    font-size: 0.82em;
-    font-weight: inherit;
-    /* If it wraps, keep the padding and rounded corners on both lines */
-    -webkit-box-decoration-break: clone;
-    box-decoration-break: clone;
-  }
   .astro-code {
     padding: 1.15rem;
     border: 1px solid var(--border);

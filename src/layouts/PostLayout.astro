@@ -1,5 +1,5 @@
 ---
-import PaperLayout from "./PaperLayout.astro";
+import Layout from "./Layout.astro";
 import config from "@/config";
 import "@/styles/post.css";
 
@@ -41,13 +41,7 @@ const structuredDataJson = JSON.stringify(structuredData).replace(
 );
 ---
 
-<PaperLayout
-  {title}
-  {description}
-  {ogImage}
-  {canonicalURL}
-  pageClass="post-page"
->
+<Layout {title} {description} {ogImage} {canonicalURL} pageClass="post-page">
   <Fragment slot="head">
     <!-- Override og:type for article pages -->
     <meta property="og:type" content="article" />
@@ -77,4 +71,4 @@ const structuredDataJson = JSON.stringify(structuredData).replace(
   </Fragment>
 
   <slot />
-</PaperLayout>
+</Layout>

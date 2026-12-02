@@ -5,6 +5,7 @@ import { resolveDefaultOgImagePath } from "@/utils/resolveDefaultOgImagePath";
 import { getAssetPath } from "@/utils/withBase";
 import config from "@/config";
 import "@/styles/global.css";
+import "@/styles/paper.css";
 import CustomHead from "@/custom/Head.astro";
 import CustomBodyEnd from "@/custom/BodyEnd.astro";
 
@@ -13,8 +14,8 @@ type Props = {
   description?: string;
   ogImage?: string;
   canonicalURL?: string;
-  /** Extra class for <html>, so one kind of page can have its own styles. */
-  htmlClass?: string;
+  /** Class for <html> that turns on one kind of page's own styles (home.css or post.css). */
+  pageClass?: "home-page" | "post-page";
 };
 
 const { site } = config;
@@ -24,7 +25,7 @@ const {
   description = site.description,
   ogImage = resolveDefaultOgImagePath(config),
   canonicalURL = new URL(Astro.url.pathname, Astro.site).href,
-  htmlClass,
+  pageClass,
 } = Astro.props;
 
 const socialImageURL = new URL(ogImage, Astro.site ?? Astro.url);
@@ -35,7 +36,7 @@ const rssHref = getAssetPath("rss.xml");
 <html
   dir={site.dir ?? "ltr"}
   lang={Astro.currentLocale ?? site.lang}
-  class:list={["overflow-y-scroll motion-safe:scroll-smooth", htmlClass]}
+  class:list={["overflow-y-scroll motion-safe:scroll-smooth", pageClass]}
 >
   <head>
     <meta charset="UTF-8" />
@@ -45,12 +46,16 @@ const rssHref = getAssetPath("rss.xml");
     <link rel="canonical" href={canonicalURL} />
     <meta name="generator" content={Astro.generator} />
 
-    <!-- Fonts: Inter for text, Google Sans Code for code -->
+    <!-- Fonts: Literata for reading, Fira Code for labels and code, Inter for the rest -->
     <Font
       cssVariable="--font-inter"
       preload={[{ subset: "latin", weight: 400, style: "normal" }]}
     />
-    <Font cssVariable="--font-google-sans-code" />
+    <Font
+      cssVariable="--font-literata"
+      preload={[{ subset: "latin", weight: 400, style: "normal" }]}
+    />
+    <Font cssVariable="--font-fira-code" />
 
     <!-- Primary meta -->
     <title>{title}</title>

@@ -1,42 +1,25 @@
 /*
- * What the home page and the post pages share: colours, fonts, labels, titles and links.
- * Page-specific styles are in home.css and post.css.
- *
- * PaperLayout.astro puts the "paper" class on <html>. Every rule is inside that class, so
- * the other pages (post list, tags, archives, about, search) keep the theme's look.
+ * What the pages share: sizes, labels, titles, reading text, lists of posts and tags.
+ * Colours are in theme.css. Styles for one kind of page are in home.css and post.css.
  *
  * Fonts: Literata for reading, Fira Code for labels and code, Inter for everything else.
- * All text colours have a contrast of at least 4.5:1 on the colours they sit on.
+ *
+ * Everything is inside "html" so that these rules win over the theme's own component
+ * styles, such as the label above a post's contents list.
  */
-html.paper {
-  /* ===== Colours and sizes ===== */
-  --background: #fbf8f1; /* warm paper */
-  --panel: #f6f2e8; /* code blocks and callouts */
-  --muted: #ece7da;
-  --border: #ddd6c6;
-  --foreground: #211f1a;
-  --prose-body: #36332c;
-  --muted-foreground: #676256;
-  --accent: #2f4bb0;
-  --accent-foreground: #ffffff;
-
+html {
+  /* ===== Sizes ===== */
   --measure: 44rem; /* width of the text. In posts, tables, code and diagrams may be wider */
   --reading-size: 1.1667rem; /* 17.5px */
 
-  &[data-theme="dark"] {
-    --background: #171612;
-    --panel: #201e19;
-    --muted: #2e2b24;
-    --border: #3a362d;
-    --foreground: #ede8dc;
-    --prose-body: #d2ccbe;
-    --muted-foreground: #a59f90;
-    --accent: #9db2ff;
-    --accent-foreground: #171612;
-  }
-
   @media (max-width: 40rem) {
     --reading-size: 1.1rem; /* 16.5px */
+  }
+
+  /* The text column, for elements that also have .app-layout (2rem = its side padding).
+     Every page uses it, so the text doesn't jump sideways from one page to the next. */
+  .text-column {
+    max-width: calc(var(--measure) + 2rem);
   }
 
   /* ===== Small labels ===== */
@@ -45,8 +28,11 @@ html.paper {
   .toc-label,
   #back-button,
   .home-label,
-  .home-posts time,
-  #all-posts {
+  #all-posts,
+  .post-list time,
+  .month-label,
+  .breadcrumb,
+  .pagination {
     font-family: var(--font-fira-code);
     font-size: 0.8rem;
     font-weight: 500;
@@ -54,10 +40,23 @@ html.paper {
     text-transform: uppercase;
     color: var(--muted-foreground);
   }
+  .breadcrumb * {
+    font-weight: inherit;
+    text-transform: inherit;
+    opacity: 1; /* the theme fades these, which makes small text hard to read */
+  }
+  .breadcrumb a:hover {
+    color: var(--accent);
+  }
+  .pagination svg {
+    width: 1.1rem;
+    height: 1.1rem;
+  }
 
-  /* ===== Page titles ===== */
+  /* ===== Titles ===== */
   .post-title,
-  .home-title {
+  .home-title,
+  .page-title {
     font-family: var(--font-literata);
     font-size: clamp(1.9rem, 1.4rem + 2.4vw, 2.8rem);
     font-weight: 700;
@@ -65,13 +64,192 @@ html.paper {
     letter-spacing: -0.015em;
     text-wrap: balance;
   }
+  .section-title {
+    font-family: var(--font-literata);
+    font-size: 1.75rem; /* the same as section headings in posts */
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+  }
 
-  /* ===== Links inside text ===== */
-  #article a:not(.heading-link),
-  #hero p a {
-    text-decoration: underline;
-    text-decoration-color: var(--accent);
-    text-decoration-thickness: 1px;
-    text-underline-offset: 3px;
+  /* The title and description at the top of a page, with a thin line below */
+  .page-head {
+    margin-top: 1.5rem;
+    padding-bottom: 1.75rem;
+    border-bottom: 1px solid var(--border);
+
+    p {
+      margin-top: 0.9rem;
+    }
+    + * {
+      margin-top: 2rem;
+    }
+  }
+
+  /* ===== Reading text: posts, the about page and introductions ===== */
+  .reading {
+    color: var(--prose-body);
+    font-family: var(--font-literata);
+    font-size: var(--reading-size);
+    line-height: 1.7;
+
+    :is(h2, h3, h4) {
+      font-family: var(--font-literata);
+      font-style: normal;
+      font-weight: 600;
+      line-height: 1.3;
+      letter-spacing: -0.01em;
+      text-wrap: balance;
+    }
+    /* A thin line starts each section */
+    h2 {
+      margin-block: 2.2em 0.8em;
+      padding-top: 1.1em;
+      border-top: 1px solid var(--border);
+      font-size: 1.5em;
+    }
+    h3 {
+      margin-block: 2em 0.6em;
+      font-size: 1.2em;
+    }
+    h4 {
+      font-size: 1.05em;
+    }
+
+    a:not(.heading-link) {
+      text-decoration: underline;
+      text-decoration-color: var(--accent);
+      text-decoration-thickness: 1px;
+      text-underline-offset: 3px;
+    }
+    .heading-link {
+      color: var(--accent);
+    }
+    li::marker {
+      color: var(--muted-foreground);
+    }
+    img {
+      border-radius: 4px;
+    }
+    blockquote {
+      border-inline-start: 2px solid var(--accent);
+      color: var(--prose-body);
+      opacity: 1;
+    }
+    :not(pre) > code {
+      padding: 0.12em 0.35em;
+      border-radius: 3px;
+      background: var(--muted);
+      font-size: 0.82em;
+      font-weight: inherit;
+      /* If it wraps, keep the padding and rounded corners on both lines */
+      -webkit-box-decoration-break: clone;
+      box-decoration-break: clone;
+    }
+  }
+  /* Show != and -> as typed, not joined into one symbol */
+  pre,
+  code {
+    font-variant-ligatures: none;
+  }
+
+  /* ===== Lists of posts (Card.astro): a thin line above each post ===== */
+  .post-list > li {
+    padding-block: 1.4rem 1.5rem;
+    border-top: 1px solid var(--border);
+
+    > a {
+      font-family: var(--font-literata);
+      font-size: 1.3rem;
+      font-weight: 600;
+      line-height: 1.35;
+      text-decoration-color: var(--accent);
+      text-decoration-thickness: 1px;
+      text-wrap: balance;
+
+      &:hover {
+        color: var(--accent);
+      }
+    }
+    > p {
+      margin-top: 0.5rem;
+      color: var(--prose-body);
+      font-family: var(--font-literata);
+      line-height: 1.65;
+    }
+    /* The date, without its calendar icon */
+    > div {
+      margin-top: 0.45rem;
+    }
+    svg {
+      display: none;
+    }
+  }
+  /* Right below a page's title there's already a line */
+  .page-head + .post-list {
+    margin-top: 0;
+
+    > li:first-child {
+      border-top: 0;
+    }
+  }
+
+  /* ===== Tags (Tag.astro) ===== */
+  .tag-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.2rem 0.6rem;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--panel);
+    font-family: var(--font-fira-code);
+    font-size: 0.8667rem; /* 13px */
+
+    svg {
+      width: 0.95em;
+      height: 0.95em;
+      color: var(--muted-foreground);
+    }
+    &:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+  }
+  .tag-link-large {
+    padding: 0.4rem 0.8rem;
+    font-size: 1rem;
+  }
+
+  /* ===== Archives: each month's name beside its posts ===== */
+  .archive-year + .archive-year {
+    margin-top: 3rem;
+  }
+  .archive-month {
+    margin-top: 1.1rem;
+    border-top: 1px solid var(--border);
+
+    .month-label {
+      padding-top: 1.4rem;
+    }
+    .post-list > li:first-child {
+      border-top: 0;
+    }
+    @media (min-width: 40rem) {
+      display: grid;
+      grid-template-columns: 9rem 1fr;
+
+      .month-label {
+        padding-top: 1.75rem; /* level with the first post's title */
+      }
+    }
+  }
+
+  /* ===== 404 ===== */
+  .not-found {
+    font-family: var(--font-literata);
+    font-size: 8rem;
+    font-weight: 700;
+    line-height: 1.1;
   }
 }

@@ -8,30 +8,37 @@
   --color-muted-foreground: var(--muted-foreground);
   --color-border: var(--border);
   --font-app: var(--font-inter);
-  --font-mono: var(--font-google-sans-code);
+  --font-mono: var(--font-fira-code);
 }
+
+/*
+ * Colours for the whole site.
+ * Text colours have a contrast of at least 4.5:1 on the colours they sit on.
+ */
 
 /* Light theme values */
 :root,
 [data-theme="light"] {
-  --background: #fdfdfd;
-  --foreground: #282728;
-  --prose-body: #44444c; /* article text: a little softer than headings */
-  --accent: #006cac;
+  --background: #fbf8f1; /* warm paper */
+  --panel: #f6f2e8; /* code blocks, callouts and tags */
+  --muted: #ece7da;
+  --border: #ddd6c6;
+  --foreground: #211f1a;
+  --prose-body: #36332c; /* reading text: a little softer than headings */
+  --muted-foreground: #676256;
+  --accent: #2f4bb0;
   --accent-foreground: #ffffff;
-  --muted: #e6e6e6;
-  --muted-foreground: #6b7280;
-  --border: #ece9e9;
 }
 
 /* Dark theme values */
 [data-theme="dark"] {
-  --background: #212737;
-  --foreground: #eaedf3;
-  --prose-body: #c9d0dc;
-  --accent: #ff6b01;
-  --accent-foreground: #ffffff;
-  --muted: #343f60;
-  --muted-foreground: #afb9ca;
-  --border: #ab4b08;
+  --background: #171612;
+  --panel: #201e19;
+  --muted: #2e2b24;
+  --border: #3a362d;
+  --foreground: #ede8dc;
+  --prose-body: #d2ccbe;
+  --muted-foreground: #a59f90;
+  --accent: #9db2ff;
+  --accent-foreground: #171612;
 }

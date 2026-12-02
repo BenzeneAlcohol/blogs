@@ -130,7 +130,7 @@ const t = useTranslations(locale);
     --pagefind-ui-border: var(--border);
     --pagefind-ui-primary: var(--accent);
     --pagefind-ui-tag: var(--background);
-    --pagefind-ui-border-radius: 0.375rem;
+    --pagefind-ui-border-radius: 4px;
     --pagefind-ui-border-width: 1px;
     --pagefind-ui-image-border-radius: 8px;
     --pagefind-ui-image-box-ratio: 3 / 2;
@@ -148,12 +148,27 @@ const t = useTranslations(locale);
       outline: 1px solid var(--accent);
     }
 
+    /* Results look like the lists of posts */
+    .pagefind-ui__result-title,
+    .pagefind-ui__result-excerpt {
+      font-family: var(--font-literata);
+    }
     .pagefind-ui__result-title a {
-      color: var(--accent);
+      color: var(--foreground);
       outline-offset: 1px;
       outline-color: var(--accent);
-      text-decoration-style: dashed;
+      text-decoration-color: var(--accent);
+      text-decoration-thickness: 1px;
       text-underline-offset: 4px;
+    }
+    .pagefind-ui__result-title a:hover {
+      color: var(--accent);
+    }
+    /* The words that were searched for */
+    mark {
+      border-radius: 2px;
+      background: color-mix(in srgb, var(--accent) 22%, transparent);
+      color: inherit;
     }
 
     .pagefind-ui__result-title a:focus-visible,

@@ -89,7 +89,7 @@ export default defineConfig({
       weights: [400, 500, 600, 700],
       styles: ["normal", "italic"],
     },
-    // Code font (also used for the generated social images, which need woff/ttf).
+    // Only for the generated social images, which need woff/ttf. No page loads it.
     {
       name: "Google Sans Code",
       cssVariable: "--font-google-sans-code",
@@ -99,7 +99,6 @@ export default defineConfig({
       styles: ["normal", "italic"],
       formats: ["woff", "ttf"],
     },
-    // The next two are only loaded on the home page and the post pages (PaperLayout.astro).
     // Reading font: a serif for titles, headings and paragraphs.
     {
       name: "Literata",
@@ -109,7 +108,7 @@ export default defineConfig({
       weights: [400, 600, 700],
       styles: ["normal", "italic"],
     },
-    // Small labels, and code in posts.
+    // Small labels, and code.
     {
       name: "Fira Code",
       cssVariable: "--font-fira-code",

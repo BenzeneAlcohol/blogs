@@ -1,25 +1,14 @@
 /*
- * The home page only. The colours, fonts, labels, titles and links it shares with the posts
- * are in paper.css. Every rule is inside the "home-page" class (see PaperLayout.astro).
+ * The home page only (the "home-page" class on <html>). What it shares with the other pages
+ * is in paper.css, and the colours are in theme.css.
  */
 html.home-page {
-  /* The same text column as the posts, so the text doesn't jump sideways when you open one */
-  #main-content > * {
-    max-width: var(--measure);
-    margin-inline: auto;
-  }
-
-  /* ===== Intro ===== */
   #hero {
     padding-block: 3.5rem 2rem;
     border-bottom: 1px solid var(--border);
 
     p {
       margin-top: 1.2rem;
-      color: var(--prose-body);
-      font-family: var(--font-literata);
-      font-size: var(--reading-size);
-      line-height: 1.7;
     }
   }
   .home-title {
@@ -33,55 +22,14 @@ html.home-page {
     margin-top: 1.75rem;
   }
 
-  /* ===== Lists of posts: a thin line above each post ===== */
   #featured,
   #recent-posts {
     padding-top: 2.5rem;
   }
-  h2 {
+  .section-title {
     margin-bottom: 1.1rem;
-    font-family: var(--font-literata);
-    font-size: 1.75rem; /* the same as section headings in posts */
-    font-weight: 600;
-    line-height: 1.3;
-    letter-spacing: -0.01em;
-  }
-  .home-posts > li {
-    margin: 0;
-    padding-block: 1.4rem 1.5rem;
-    border-top: 1px solid var(--border);
-
-    > a {
-      color: var(--foreground);
-      font-family: var(--font-literata);
-      font-size: 1.3rem;
-      font-weight: 600;
-      line-height: 1.35;
-      text-decoration-color: var(--accent);
-      text-decoration-style: solid;
-      text-decoration-thickness: 1px;
-      text-wrap: balance;
-
-      &:hover {
-        color: var(--accent);
-      }
-    }
-    > p {
-      margin-top: 0.5rem;
-      color: var(--prose-body);
-      font-family: var(--font-literata);
-      line-height: 1.65;
-    }
-    /* The date, without its calendar icon */
-    > div {
-      margin-top: 0.45rem;
-    }
-    svg {
-      display: none;
-    }
   }
 
-  /* ===== Link to all posts ===== */
   #all-posts {
     margin-block: 1.5rem 3rem;
     padding-top: 1.5rem;

@@ -1,35 +1,45 @@
 ---
-title: Capture Data Change using Postgres WAL
-description: Using postgres WAL!
+title: Change data capture with the Postgres WAL
+description: Building a small CDC application in Java to see how Postgres streams changes, and what happens when it goes down or a second one connects.
 pubDatetime: 2026-11-29T16:01:00.000Z
 tags: []
 featured: true
 draft: false
 ---
-Change data capture is something you would have read about casually when you read about caches, analytics, dashboards etc. There are whole lot of blogs you can read about CDC, in this one I will be building a very small CDC application just to explain its features, uses and as I build it I will scale it up as well.
+Change data capture (CDC) is something you've probably come across while reading about caches, search, analytics or dashboards. There are a whole lot of blogs about it. In this one, I will be building a very small CDC application on top of Postgres to see how it actually works: where the changes come from, what they look like, and what happens when the application goes down or a second one connects.
 
 ## Setup
 
-* Postgres running on docker with `wal_level=logical`
-* Java application connected to that postgres
+* Postgres 17 running on Docker with `wal_level=logical`
+* A Java application connected to it
 
 All the detailed code will be available on my github repo.
 
 ## Understanding CDC and WAL&#x20;
 
-Step 1 is to actually understand CDC. So lets say you have a table of products. This table is being used by multiple services throughout the network. Service A uses it for fetching product metadata. Service B is using it for making the actual transactions on these products. The service A uses the metadata to do something, for example, calculate total number of products available. Service B, changes the item numbers.&#x20;
+Let's say you run an online shop. Your products are stored in Postgres, which is the source of truth. Customers find them through search, which runs on something like Elasticsearch and keeps its own copy of every product. Each product now lives in two places, so when it changes in Postgres, the copy in the search index has to change too.
 
-Now, A generates reports beforehand because it does not want to do complex operations when a **generate** function is called. However, when B changes the numbers, A has to know that B has changed something. If it doesn't, it is going to have the stale data till a job is run, or generate is clicked. It could also be that the stale data is permitte for lets say upto 1000 discrepencies. So now service A has to keep watching till it knows that there is a change past the permitted value.
+If it doesn't, the coffee mug might cost 102 on its product page but still show up as 100 in search. Or a product might be deleted from Postgres, but customers can still find it in search and click through to a page that no longer exists.
 
-This is where CDC kicks in. CDC lets A connect to CDC service (lets call it CDC service hereon), that notifies A whenever there is a change in the DB. This includes change directly through scripts, admins, ANY other service connected to the same schema DB. So now, A knows there is a change, and the application layer logic lets the service control what to do.
+How quickly search has to catch up depends on how much staleness you can live with. If it can be an hour behind, and rebuilding the index is cheap enough, you could rebuild it every hour and not need CDC at all. But let's say it can only be a few seconds behind. How does it find out that something has changed?
+
+The first idea is to make the product service update both, Postgres first and then the search index. But these are two separate systems, and this approach doesn't put both writes in one transaction. If the service crashes between them, Postgres has the new price and search still has the old one, and unless you've built something to repair it, it can stay that way. This also only covers changes made through the product service. A nightly pricing job, another service writing to the same table, or an admin fixing a price with SQL would each have to update the index too.
+
+The second idea is polling. You add an `updated_at` column, and every few seconds you ask Postgres for everything that has changed since the last check. This covers every writer, as long as each change updates that column, which a trigger can take care of. But once a row is deleted, there's nothing left for the query to find. And if a price changes twice between checks, you only see the latest one, which is fine for search but not for something like a price history.
+
+There's also a less obvious problem. In Postgres, `now()` gives you [the time the transaction started](https://www.postgresql.org/docs/17/functions-datetime.html), not the time it committed. Let's say `updated_at` is set using `now()`, and a transaction starts at 10:00:00 and commits at 10:00:10. A check at 10:00:05 can't see the change yet, because it hasn't been committed. When it is, its `updated_at` still says 10:00:00. If the next check only looks for changes after 10:00:05, it misses that update. You can work around these problems, for example with soft deletes or checks that overlap, but each workaround is one more thing to get right.
+
+CDC takes a different approach. Postgres already records changes to regular tables in its write-ahead log, or WAL ([unlogged tables](https://www.postgresql.org/docs/17/sql-createtable.html) are an exception). Instead of relying on every writer to tell us what changed, or repeatedly querying the table, we can read the changes from that log. Once this is set up, our application can receive committed inserts, updates and deletes from those tables, whether they came from the product service, the pricing job or an admin using psql.
+
+What happens next is up to the application. For search, it would update the product in the index or remove it. A reporting service could use the same changes differently, for example by waiting for 1,000 of them before rebuilding its report. To keep this demo small, I won't be connecting a real search index. My application just prints each change, at the point where a real one would update the index.
 
 ### How does our CDC application know this?
 
 Everything is well and good if our CDC application was a blackbox that did this. But we want to create this blackbox.&#x20;
 
-Different DBs offer different ways of letting the application know the DB was changed. In case of postgres (our discussion here), there is something called a "Write Ahead log" that logs everything before it happens. This is like the transactional logs that DB refers to as its own ultimate source of truth. This also helps when a master DB goes down in a cluster of master and replicas.&#x20;
+Different DBs offer different ways of letting the application know the DB was changed. In case of postgres (our discussion here), it's the WAL I mentioned above. The log records describing a change must be safely on disk [before the changed data files are written](https://www.postgresql.org/docs/17/wal-intro.html). This is like the transactional logs that DB refers to as its own ultimate source of truth. This also helps when a master DB goes down in a cluster of master and replicas.&#x20;
 
-We connect our application to this function of postgres, which it exposes through `DriverManager` in java.
+Postgres lets our application read these changes through its replication protocol. In java, `DriverManager` opens the connection, and the Postgres JDBC driver gives us the replication API.
 
 What we do with this is upto us. First lets write the code for this.
 
@@ -102,14 +112,14 @@ I have captured different usecases and my observations.
 
 ## Observations
 
-**What the runs showed:**
+What the runs showed:
 
-1. **Inserts, updates and deletes all appear,** each wrapped in `BEGIN`/`COMMIT` with its transaction id.&#x20;
-2. **Changes arrive only when the transaction commits.**
-3. **An `UPDATE` shows the whole new row, but a `DELETE` shows only the primary key** (`DELETE: id[integer]:2`). Postgres logs only the key for deleted rows by default. Seeing old values needs `ALTER TABLE ... REPLICA IDENTITY FULL`.
-4. **Schema changes don't appear.** `ALTER TABLE ... ADD COLUMN stock` printed nothing, and the next update simply included `stock[integer]:5`.
-5. **Every step is delivered, not just the final state.** A transaction that inserted, updated and then deleted the same row produced all three changes, even though the row doesn't exist at the end.
-6. **Nothing is lost while the watcher is down.** I stopped it, changed a price, and started it again. It printed only that missed change and repeated nothing it had already acknowledged.
+1. Inserts, updates and deletes all appear, each wrapped in `BEGIN`/`COMMIT` with its transaction id.&#x20;
+2. Changes arrive only when the transaction commits.
+3. In my test, an `UPDATE` showed the whole new row, but a `DELETE` showed only the primary key (`DELETE: id[integer]:2`). An `UPDATE` doesn't always include everything, though. If a large value is stored outside the row (Postgres calls this TOAST) and didn't change, `test_decoding` can print `unchanged-toast-datum` instead of the value ([source](https://github.com/postgres/postgres/blob/REL_17_STABLE/contrib/test_decoding/test_decoding.c)). Postgres logs only the key for deleted rows by default. Seeing old values needs `ALTER TABLE ... REPLICA IDENTITY FULL`.
+4. Schema changes don't appear. `ALTER TABLE ... ADD COLUMN stock` printed nothing, and the next update simply included `stock[integer]:5`.
+5. Every step is delivered, not just the final state. A transaction that inserted, updated and then deleted the same row produced all three changes, even though the row doesn't exist at the end.
+6. Nothing is lost while the watcher is down. I stopped it, changed a price, and started it again. It printed only that missed change and repeated nothing it had already acknowledged.
 
 The final point is the most important one. My watcher can be stopped for a deploy, a crash or a restart, and it still doesn't miss anything: the changes made while it was down wait in the slot, and when it comes back it catches up from where it left off, in the same order they were committed.&#x20;
 

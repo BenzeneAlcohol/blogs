@@ -19,15 +19,14 @@ const t = useTranslations(locale);
     class="app-layout my-1 flex flex-1 items-center justify-center"
   >
     <div class="mb-14 flex flex-col items-center justify-center">
-      <h1 class="text-accent text-9xl font-bold">404</h1>
+      <h1 class="not-found">404</h1>
       <span aria-hidden="true"> ¯\_(ツ)_/¯ </span>
-      <p class="mt-4 text-2xl sm:text-3xl">{t.notFound.message}</p>
-      <LinkButton
-        href={getRelativeLocaleUrl(locale, "")}
-        class="my-6 text-lg underline decoration-dashed underline-offset-8"
-      >
-        {t.notFound.goHome}
-      </LinkButton>
+      <p class="reading mt-6">{t.notFound.message}</p>
+      <p class="reading mt-2">
+        <LinkButton href={getRelativeLocaleUrl(locale, "")}>
+          {t.notFound.goHome}
+        </LinkButton>
+      </p>
     </div>
   </main>
 

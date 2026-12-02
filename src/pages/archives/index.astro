@@ -55,8 +55,8 @@ const publishDate = (post: CollectionEntry<"posts">) =>
       )
         .sort(([yearA], [yearB]) => Number(yearB) - Number(yearA))
         .map(([year, yearGroup]) => (
-          <div>
-            <span class="text-2xl font-bold">{year}</span>{" "}
+          <div class="archive-year">
+            <span class="section-title">{year}</span>{" "}
             <sup class="text-muted-foreground text-sm">{yearGroup.length}</sup>
             {Object.entries(
               getPostsByGroupCondition(
@@ -66,18 +66,14 @@ const publishDate = (post: CollectionEntry<"posts">) =>
             )
               .sort(([monthA], [monthB]) => Number(monthB) - Number(monthA))
               .map(([month, monthGroup]) => (
-                <div class="flex flex-col sm:flex-row">
-                  <div class="mt-6 min-w-36 text-lg sm:my-6">
-                    <span class="font-bold">
-                      {monthFormatter.format(
-                        new Date(2000, Number(month) - 1, 1)
-                      )}
-                    </span>{" "}
-                    <sup class="text-muted-foreground text-xs">
-                      {monthGroup.length}
-                    </sup>
+                <div class="archive-month">
+                  <div class="month-label">
+                    {monthFormatter.format(
+                      new Date(2000, Number(month) - 1, 1)
+                    )}{" "}
+                    <sup>{monthGroup.length}</sup>
                   </div>
-                  <ul>
+                  <ul class="post-list">
                     {monthGroup
                       .sort(
                         (a, b) =>

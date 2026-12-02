@@ -1,7 +1,7 @@
 ---
 title: '100 sold, 92 still in stock: lost updates and hot rows in Postgres'
 description: >-
-  Twenty buyers, one row. Why read-modify-write silently loses sales, why
+  Up to 40 buyers, one row. Why read-modify-write silently loses sales, why
   synchronized and FOR UPDATE don't fix it the way you'd expect, and why even a
   correct fix hits a ceiling.
 pubDatetime: 2026-11-22T09:00:00.000Z
@@ -19,9 +19,9 @@ Recently I was trying to write the low level design for an app like bookmyshow a
 
 Now ofcourse not every software engineer gets the chance to test out something at this scale. For most, they do not even have to worry about contending reads or writes because the chance that two people touch the same item at the same time AND proceed to change it at the same time is going to be very low. Most applications are built for availability and are ready to sacrifice consistency for it.&#x20;
 
-But I wanted to simulate the same. Why is this topic so interesting in high level design problems? I wrote a small application that has just one product, whose quantity will be decreased by many users simultaneously. I will be trying various strategies for fixing the issue, starting from a monolith application where it is the easiest to fix, and moving on to a distributed cluster.
+But I wanted to simulate the same. Why is this topic so interesting in high level design problems? I wrote a small application that has just one product, whose quantity will be decreased by many users simultaneously. I will be trying various strategies for fixing the issue, starting from a monolith application where it is the easiest to fix, and moving on to two servers.
 
-I will be talking about the application level fix (synchronized thread lock), then a DB level lock, how JDBC handles it in the application (there are some catches here as well), then ultimately the final boss - multiple servers talking to the DB under very high load.
+I will be talking about the application level fix (synchronized thread lock) and why it breaks with two servers, then a DB level lock, how JDBC handles it in the application (there are some catches here as well), then ultimately the final boss - up to 40 buyers in one process, all trying to update the same row.
 
 > \[!TIP] The short version
 >
@@ -35,7 +35,7 @@ I will be talking about the application level fix (synchronized thread lock), th
 * **Database:** Postgres 17 in Docker, default settings.
 * **App:** Java 21 with plain JDBC and no pool. Each buyer is a thread with its own connection, like a separate user of the app.
 * **Data:** one table, `products (id, name, stock)`, with one row: Headphones.
-* **Two servers:** a script starts two copies of the program at the same moment, like two instances of the same app.
+* **Two servers (part 1 only):** a script starts two copies of the program at the same moment, like two instances of the same app. The hot row test in part 2 runs in one process.
 
 ```mermaid
 flowchart LR
@@ -57,9 +57,10 @@ The naive way:
 * Update the count in a local variable
 * Then write it to the DB
 
-This goes through 3 steps, and none of the steps are blocking. The read of course blocks another write from happening for that small timeframe, BUT, it doesn't block the write to happen once the read is over. So, a code that looks like below
+This goes through 3 steps, and nothing ties them together. In Postgres, [a normal read doesn't block a write](https://www.postgresql.org/docs/17/mvcc-intro.html), not even while the read is running. Two updates to the same row do have to wait for each other, BUT by then both threads may have already read the same number. So, a code that looks like below
 
-```java file="StockDemo.java"
+```java
+// Simplified
 int stock = readStock(conn);        // SELECT stock FROM products WHERE id = 1
 int newStock = stock - 1;           // subtract 1, in Java
 writeStock(conn, newStock);         // UPDATE products SET stock = <newStock> WHERE id = 1
@@ -67,13 +68,14 @@ writeStock(conn, newStock);         // UPDATE products SET stock = <newStock> WH
 
 becomes something like this when multiple threads are running:
 
-```java file="StockDemo.java"
-int stock#1 = readStock(conn#1);        // SELECT stock FROM products WHERE id = 1, THREAD 1
-int stock#2 = readStock(conn#2);        // SELECT stock FROM products WHERE id = 1, THREAD 2
-int newStock#1 = stock#1 - 1;           // subtract 1, in Java THREAD 1
-int newStock#2 = stock#2 - 1;           // subtract 1, in Java THREAD 2
-writeStock(conn#1, newStock#1);         // UPDATE products SET stock = <newStock> WHERE id = 1 THREAD 1
-writeStock(conn#2, newStock#2);         // UPDATE products SET stock = <newStock> WHERE id = 1 THREAD 2
+```text
+Pseudocode: one possible order
+Thread 1: stock1 = readStock(conn1)         SELECT stock FROM products WHERE id = 1
+Thread 2: stock2 = readStock(conn2)         SELECT stock FROM products WHERE id = 1
+Thread 1: newStock1 = stock1 - 1            subtract 1, in Java
+Thread 2: newStock2 = stock2 - 1            subtract 1, in Java
+Thread 1: writeStock(conn1, newStock1)      UPDATE products SET stock = <newStock1> WHERE id = 1
+Thread 2: writeStock(conn2, newStock2)      UPDATE products SET stock = <newStock2> WHERE id = 1
 ```
 
 So ultimately the lines become jumbled when executed, and there is a lost update.&#x20;
@@ -103,19 +105,22 @@ Both writes succeed. The second one overwrites the first with the same number, s
 
 The easiest solution for this on an application level is to wrap the entire execution under a synchronized block
 
-```java file="StockDemo.java"
+```java
+// Simplified
+int stock;
 synchronized(StockDemo.class) {
-    int stock = readStock(conn);        // SELECT stock FROM products WHERE id = 1
+    stock = readStock(conn);            // SELECT stock FROM products WHERE id = 1
 }
+int newStock = stock - 1;               // subtract 1, in Java
 synchronized(StockDemo.class) {
-    int newStock = stock - 1;           // subtract 1, in Java
     writeStock(conn, newStock);         // UPDATE products SET stock = <newStock> WHERE id = 1
 }
 ```
 
 The above is wrong. You want to wrap the ENTIRE bunch of commands else its as equal to not wrapping it.
 
-```java file="StockDemo.java"
+```java
+// Simplified
 synchronized(StockDemo.class) {
     int stock = readStock(conn);        // SELECT stock FROM products WHERE id = 1
     int newStock = stock - 1;           // subtract 1, in Java
@@ -133,9 +138,9 @@ Now, this is a very interesting solution. In any interview, someone who has read
 
 * How does your application process SQL commands? Is it with auto commit on or off? This makes a difference because with auto commit on, *each SQL command* is automatically committed at the end of that command.
 
-If you think about it, **SELECT … FOR UPDATE** will lock that row - but only for that specific line. It is not going to lock it till its updated. It is going to lock it till it is updated ONLY if you hold the commit. Else your java application thinks&#x20;
+If you think about it, SELECT … FOR UPDATE will lock that row - but only till its transaction ends, not till the row is updated. With auto commit off, it ends when you commit or roll back. With auto commit on, your java application thinks&#x20;
 
-"Ok, I saw this SELECT … FOR UPDATE, let me send it to postgres". DB gets it, locks the row. But then your application since it has auto commit on, asks DB to commit it and moves on to the next statement. The lock is released without any actual update happening.&#x20;
+"Ok, I saw this SELECT … FOR UPDATE, let me send it to postgres". DB gets it, locks the row. But since auto commit is on, the SELECT is its own transaction, which ends as soon as the statement finishes. The lock is released without any actual update happening.&#x20;
 
 ### auto commit off
 
@@ -171,13 +176,13 @@ conn.commit();                                // ...to here
 
 With two servers, the stock started at 200 and there were 200 purchases.
 
-**Locking each step separately (#2) only reduced the damage.** The gap between the read and the write was still unprotected. Fewer updates were lost only because the locks happened to slow the buyers down.
+Locking each step separately (#2) only reduced the damage. The gap between the read and the write was still unprotected. Fewer updates were lost only because the locks happened to slow the buyers down.
 
-**Locking the whole read → subtract → write (#3) was correct, on one server.** All 20 buyers took turns.
+Locking the whole read → subtract → write (#3) was correct, on one server. All 20 buyers took turns.
 
-**Then a second server lost 45% again (#4).** `synchronized` only works inside one JVM. Each server had its own lock and never saw the other's:
+Then a second server lost 45% again (#4). `synchronized` only works inside one JVM. Each server had its own lock and never saw the other's:
 
-**`SELECT ... FOR UPDATE` alone was as bad as nothing (#5).** JDBC connections start in autocommit mode, where every statement is its own transaction. A row lock lasts until its transaction ends, so the lock was released the moment the `SELECT` finished, before the `UPDATE` ran.
+`SELECT ... FOR UPDATE` alone was as bad as nothing (#5). JDBC connections start in autocommit mode, where every statement is its own transaction. A row lock lasts until its transaction ends, so the lock was released the moment the `SELECT` finished, before the `UPDATE` ran.
 
 Removing every Java lock changed nothing (#7). The database alone coordinated 40 buyers across two processes.
 
@@ -187,18 +192,22 @@ Removing every Java lock changed nothing (#7). The database alone coordinated 40
 
 Now the purchases are correct. What happens in a flash sale, when everyone buys the same product?
 
-Each buyer keeps buying for 5 seconds. The stock is 1,000,000, so it never sells out during the test. Every mode below was correct: in every run, the stock went down by exactly the number of purchases. They differ only in how long buyers wait for each other.
+To find out, I tested three ways of buying: `forupdate`, `atomic` and `buckets`. The code for each one is in the tabs below. Each run has 5, 20 or 40 buyers, and each buyer has their own connection. As soon as one purchase finishes, the buyer starts the next one (a closed loop), and they keep going for about 5 seconds, including the time it takes to connect. Purchases per second is the total number of purchases divided by 5. The average time per purchase is the number of buyers × 5 seconds, divided by the total number of purchases, so it includes the time spent waiting for a lock.
 
-There are some interesting cases here. The cases I have covered below are very simple, assuming that payment and stock decrement takes place at the same time and there is a guarantee. However, that is never the case in real life.
+The stock starts at 1,000,000 (for `buckets`, that's 100,000 in each of the 10 rows) so that it doesn't run out during the test. If it did, some attempts would find nothing left to buy, and I'd no longer be measuring only real purchases. Even the fastest result in this post, about 21,900 purchases per second (with `synchronous_commit` off, which I get to below), uses only about 110,000 of the stock in 5 seconds.
 
-A user gets upto 5 minutes for completely the payment, and once the payment is completed a callback is called which continues the process. There are multiple ways to do this.&#x20;
+At the end of each run, the program prints the number of purchases and how much the stock went down in the database. These matched in every run, so none of the three lost any updates. What's left to compare is speed. When buyers need the same row, they have to wait for whoever has it locked. So the main things to look at are how long each purchase holds the lock, and how many rows the buyers are spread across.
 
-* You can set status flag for each item (You can no longer have just a quantity and name in the product table, you now need to make individual items as well)&#x20;
-* SELECT only those items whose status is "PURCHASABLE". If they are "PAYMENT_PENDING" or "SOLD", you cannot display those to the user.
-
-Again, you might ask what if the payment took too long and the window closed? In that case you can add another column called `payment_initiated` and filter out rows using that column as well.&#x20;
-
-Now this was if all the APIs are in the same service. If they are in different services, with their own DBs, its a different case. You can either go through the pain of coordinately each service, use SAGA pattern, or use an external service like temporal. Multiple interesting ways to go about this. I will be talking about this in another blog.&#x20;
+> \[!DANGER] Real payments make this harder
+> This test doesn't include a payment. In real life, paying is a separate step that takes time. Let's say a user gets up to 5 minutes to pay, and once they've paid, the payment provider calls your app back to continue the process. You don't want to hold a row lock and a database connection for all that time, so you have to reserve the item first. Here's one way to do this:
+>
+> * Give each item its own row and status, instead of having one row with a quantity. This suits things like numbered seats.
+> * Show users only the items that are `PURCHASABLE`, not the ones that are `PAYMENT_PENDING` or `SOLD`.
+> * When a user picks an item, change it to `PAYMENT_PENDING` in a single `UPDATE` that only works if it's still available. Save the order ID and the `payment_initiated` time in the same `UPDATE`, then check that it changed one row. If it didn't change any, someone else got there first. If you check with a normal `SELECT` first and then update without checking again, you bring back the race from part 1.
+>
+> Again, you might ask what if the payment took too long and the window closed? If an item has been `PAYMENT_PENDING` for more than 5 minutes, based on `payment_initiated`, you can treat it as available again, both when showing items and in the `UPDATE` that reserves them. But the payment could still go through after that. So the callback also needs a single `UPDATE` that marks the item as `SOLD` only if it's still reserved for that order. If someone else has taken it by then, the user needs a refund. The same callback can also [arrive more than once](https://docs.stripe.com/webhooks), so if the item is already `SOLD` to that order, there's nothing more to do, and definitely no refund.
+>
+> All of this assumes the APIs are in the same service and share a database. If they're in different services with their own DBs, a normal database transaction can't cover all of them. One common option is the [saga pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/saga): each service commits its own change, and if a later step fails, the earlier changes are undone, for example by making the item available again. You can coordinate these steps yourself or use something like [Temporal](https://temporal.io/blog/saga-pattern-made-easy). There are multiple interesting ways to go about this. I will be talking about this in another blog.
 
 For now, let us only focus on hot write contention.
 
@@ -242,7 +251,7 @@ For now, let us only focus on hot write contention.
   </Tab>
 </Tabs>
 
-The concept of bucket is that you divide a single stock into multiple buckets. DB picks one bucket for the stock from its buckets and uses it. That way, you now have randomized the load into n different rows from 1 single row. This is same as having n items for a stock with n quantity and acquiring lock for each item. The only difference is since there is no individual data for a stock, you combine it and to reduce the number of rows, you club them into buckets.
+The concept of bucket is that you divide a single stock into multiple buckets. For each purchase, the Java app picks a random bucket and updates that row. That way, you now have randomized the load into n different rows from 1 single row. This is same as having n items for a stock with n quantity and acquiring lock for each item. The only difference is since there is no individual data for a stock, you combine it and to reduce the number of rows, you club them into buckets.
 
 Purchases per second (two runs each):
 
@@ -291,7 +300,7 @@ To see what was left, I temporarily switched `synchronous_commit` off, so a comm
 | `atomic`    | \~1,500 per second                  | \~21,900 per second |
 | `forupdate` | \~905 per second                    | \~1,580 per second  |
 
-For a single `UPDATE`, the lock is held mainly while the commit is written to disk (about 0.6 ms here), and nobody else can touch the row in the meantime. `forupdate` barely improved, because its lock is held mainly during the round trips between Java and Postgres.
+For a single `UPDATE`, the lock is held mainly while the commit is written to disk (about 0.6 ms here, estimated from throughput, not measured directly), and nobody else can touch the row in the meantime. `forupdate` barely improved, because its lock is held mainly during the round trips between Java and Postgres.
 
 > \[!DANGER] Don't turn this off for stock
 > With `synchronous_commit = off`, a database crash can lose the last fraction of a second of commits that were already confirmed to the app. The data stays consistent, but those purchases vanish. That's acceptable for view counts or likes, not for stock or payments. It can be set per transaction with `SET LOCAL synchronous_commit = off`, so you don't have to change it for the whole database.
@@ -304,8 +313,8 @@ Ten rows didn't give 10× over `atomic`. With 40 buyers and 10 buckets, about 4 
 
 ## How to spot it in production
 
-* **Lost updates don't show up anywhere.** There's no error. In this demo they were only visible by comparing the expected stock with the actual stock. In production that means a reconciliation job, for example orders placed vs. stock removed.
-* **Sessions waiting on locks.** This is the query behind the output above:
+* Lost updates don't show up anywhere. There's no error. In this demo they were only visible by comparing the expected stock with the actual stock. In production that means a reconciliation job, for example orders placed vs. stock removed.
+* Sessions waiting on locks. This is the query behind the output above:
 
   ```sql
   SELECT pid, state, wait_event_type, wait_event, left(query, 60) AS query
@@ -315,8 +324,8 @@ Ten rows didn't give 10× over `atomic`. With 40 buyers and 10 buckets, about 4 
   ```
 
   Many rows with `wait_event_type = Lock` means a queue on one lock.
-* **`idle in transaction`.** A session that holds a transaction, and its locks, while the app does something else. If code fails before `commit()` and never calls `rollback()`, the transaction stays open and everyone else waits behind it.
-* **Latency rising while throughput stays flat** as traffic grows. That's the signature of a hot row.
+* `idle in transaction`. A session that holds a transaction, and its locks, while the app does something else. If code fails before `commit()` and never calls `rollback()`, the transaction stays open and everyone else waits behind it.
+* Latency rising while throughput stays flat as traffic grows. That's the signature of a hot row.
 
 ## Fixes, and what each one costs
 
@@ -335,4 +344,4 @@ Ten rows didn't give 10× over `atomic`. With 40 buyers and 10 buckets, about 4 
 * A hot row can't be fixed by adding servers or connections. Hold the lock for less time (one statement, nothing else in the transaction), or split the row so there are more locks.
 
 > \[!NOTE] Caveats
-> The app and Postgres shared the same 12 CPU cores, and the database was on the same machine, so a round trip took only about 0.3 ms. Over a real network, `forupdate` would fall further behind `atomic`. Commit speed depends on the disk, and cloud disks often take longer per flush, which lowers the hot-row ceiling further. The seven versions in the first table were made by editing one file between runs. Runs varied by about ±15%.
+> The app and Postgres shared the same 6 physical CPU cores (12 hardware threads), and the database was on the same machine, so a round trip took only about 0.3 ms. Over a real network, `forupdate` would fall further behind `atomic`. Commit speed depends on the disk, and cloud disks often take longer per flush, which lowers the hot-row ceiling further. The seven versions in the first table were made by editing one file between runs. The repo only has #6, so it can't rerun the others as it is. Runs varied by about ±15%.
