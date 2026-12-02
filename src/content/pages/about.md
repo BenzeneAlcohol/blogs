@@ -3,9 +3,13 @@ title: "About"
 description: "What this blog is about."
 ---
 
-This blog rebuilds production failures as small, runnable Java experiments, then measures them.
+trying out different ways of writing and learning code
 
-Each post follows the same path: **the setup**, **why the technology is used**, **what normal looks like**, **how it breaks**, **how you'd diagnose it**, and **the fix, including what the fix costs**.
+GitHub: [github.com/BenzeneAlcohol/tutorials](https://github.com/BenzeneAlcohol/tutorials)
+
+Email: [muthuku37@gmail.com](mailto:muthuku37@gmail.com)
+
+This blog rebuilds production failures as small, runnable Java experiments, then measures them.
 
 Topics so far: connection pooling, database concurrency, scheduled jobs, rate limiting and caching. Queues, distributed locks and resilience patterns are next.
 

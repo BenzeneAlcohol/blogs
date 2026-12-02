@@ -3,7 +3,7 @@ import { defineAstroPaperConfig } from "./src/types/config";
 export default defineAstroPaperConfig({
   site: {
     url: "https://example.com/", // TODO: your domain, once you host it
-    title: "Production Failures, Measured",
+    title: "Learning to develop systems",
     description:
       "Small Java experiments that break the way production systems break: connection pools, caches, rate limiters, queues. Run it, measure it, understand it.",
     author: "Muthukumar",
