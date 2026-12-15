@@ -25,6 +25,7 @@ New posts go in `src/content/posts/` as `.mdx`. See `stale-cache-after-update.md
 | Callout box | `> [!WARNING] Title` (also NOTE, TIP, IMPORTANT, DANGER) |
 | Code with a filename | ` ```java file="Shop.java" ` |
 | Tabs | `<Tabs><Tab group="x" label="A" checked>...</Tab></Tabs>`, with no import needed (the post page provides them) |
+| Interactive HTML | Put the `.html` file in `public/embeds/` and embed with `<InteractiveEmbed src="/embeds/file.html" title="..." height={680} />` (also in Keystatic's **+** menu) |
 
 In `.mdx`, a bare `<` or `{` in prose is read as code: write "under 1%" rather than using the less-than sign. Don't put `import` lines in posts: Keystatic can't edit files that have them.
 

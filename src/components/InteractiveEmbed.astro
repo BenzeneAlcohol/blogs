@@ -1,0 +1,173 @@
+---
+type Props = {
+  src: string;
+  title: string;
+  height?: number | string | null;
+};
+
+const { src, title, height } = Astro.props;
+const parsedHeight = Number(height);
+const initialHeight = parsedHeight > 0 ? parsedHeight : 680;
+---
+
+<figure class="interactive-embed" data-pagefind-ignore>
+  <div class="interactive-embed-bar">
+    <span class="interactive-embed-title">{title}</span>
+    <a
+      class="interactive-embed-open"
+      href={src}
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      Open full screen ↗
+    </a>
+  </div>
+  <iframe
+    class="interactive-embed-frame"
+    src={src}
+    title={title}
+    loading="lazy"
+    style={`height: ${initialHeight}px`}
+    data-interactive-embed
+    data-min-height={String(initialHeight)}
+  ></iframe>
+</figure>
+
+<script>
+  const boundFrames = new WeakSet<HTMLIFrameElement>();
+  const frameObservers = new WeakMap<HTMLIFrameElement, ResizeObserver>();
+  let themeObserverBound = false;
+
+  function syncTheme(iframe: HTMLIFrameElement) {
+    try {
+      const doc = iframe.contentDocument;
+      if (!doc) return;
+      const theme =
+        document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+      doc.documentElement.setAttribute("data-theme", theme);
+      const toggleBtn = doc.getElementById("theme-toggle-btn");
+      if (toggleBtn) {
+        toggleBtn.style.display = "none";
+      }
+    } catch {
+      // Ignore cross-origin iframes.
+    }
+  }
+
+  function resizeFrame(iframe: HTMLIFrameElement) {
+    try {
+      const doc = iframe.contentDocument;
+      if (!doc || !doc.body) return;
+      doc.documentElement.style.height = "auto";
+      doc.body.style.height = "auto";
+      doc.body.style.minHeight = "0";
+      const h = Math.ceil(doc.body.getBoundingClientRect().height);
+      if (h > 0) {
+        iframe.style.height = `${h + 4}px`;
+      }
+    } catch {
+      // Ignore cross-origin iframes.
+    }
+  }
+
+  function attachFrame(iframe: HTMLIFrameElement) {
+    syncTheme(iframe);
+    resizeFrame(iframe);
+
+    try {
+      const doc = iframe.contentDocument;
+      if (!doc || !doc.body) return;
+      const prevObserver = frameObservers.get(iframe);
+      prevObserver?.disconnect();
+      const observer = new ResizeObserver(() => {
+        resizeFrame(iframe);
+      });
+      observer.observe(doc.body);
+      frameObservers.set(iframe, observer);
+    } catch {
+      // Ignore cross-origin iframes.
+    }
+  }
+
+  function setupEmbeds() {
+    const frames = document.querySelectorAll<HTMLIFrameElement>(
+      "iframe[data-interactive-embed]"
+    );
+
+    frames.forEach(iframe => {
+      if (!boundFrames.has(iframe)) {
+        boundFrames.add(iframe);
+        iframe.addEventListener("load", () => attachFrame(iframe));
+      }
+
+      try {
+        const doc = iframe.contentDocument;
+        if (
+          doc &&
+          doc.readyState === "complete" &&
+          doc.body &&
+          doc.body.children.length > 0
+        ) {
+          attachFrame(iframe);
+        }
+      } catch {
+        // Ignore cross-origin iframes.
+      }
+    });
+
+    if (!themeObserverBound) {
+      themeObserverBound = true;
+      new MutationObserver(() => {
+        const activeFrames = document.querySelectorAll<HTMLIFrameElement>(
+          "iframe[data-interactive-embed]"
+        );
+        activeFrames.forEach(syncTheme);
+      }).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme"],
+      });
+    }
+  }
+
+  document.addEventListener("astro:page-load", setupEmbeds);
+</script>
+
+<style is:global>
+  .interactive-embed {
+    margin: 1.75rem 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--panel);
+  }
+  .interactive-embed-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.5rem 0.85rem;
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-inter);
+    font-size: 0.85rem;
+    color: var(--muted-foreground);
+  }
+  .interactive-embed-title {
+    font-weight: 500;
+    color: var(--foreground);
+  }
+  .interactive-embed-open {
+    color: var(--muted-foreground);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .interactive-embed-open:hover {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+  .interactive-embed-frame {
+    display: block;
+    width: 100%;
+    border: 0;
+    background: transparent;
+  }
+</style>
