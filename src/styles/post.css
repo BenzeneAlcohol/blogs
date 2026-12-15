@@ -78,6 +78,7 @@ html.post-page {
       .mermaid-diagram,
       .table-wrapper,
       .tabs,
+      .interactive-embed,
       div:has(> :is(pre, .mermaid-diagram)),
       p:has(> img)
     ) {

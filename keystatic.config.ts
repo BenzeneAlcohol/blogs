@@ -2,7 +2,7 @@
 // It reads and writes the same .mdx files in src/content/posts/ that the site is built from.
 // Every front matter field from src/content.config.ts is listed here, so saving never drops one.
 import { config, fields, collection } from "@keystatic/core";
-import { repeating, wrapper } from "@keystatic/core/content-components";
+import { block, repeating, wrapper } from "@keystatic/core/content-components";
 
 export default config({
   storage: { kind: "local" },
@@ -75,6 +75,25 @@ export default config({
                 }),
                 label: fields.text({ label: "Tab title" }),
                 checked: fields.checkbox({ label: "Open by default" }),
+              },
+            }),
+            // Standalone interactive HTML under public/embeds/; see src/components/InteractiveEmbed.astro
+            InteractiveEmbed: block({
+              label: "Interactive HTML",
+              schema: {
+                src: fields.text({
+                  label: "HTML file path",
+                  description: "Path under public/, e.g. /embeds/kafka-concepts-1-2-3.html",
+                }),
+                title: fields.text({
+                  label: "Title",
+                  description: "Shown in the bar above the embed and used for accessibility",
+                }),
+                height: fields.integer({
+                  label: "Initial height (px)",
+                  description: "Fallback height before auto-resize",
+                  defaultValue: 680,
+                }),
               },
             }),
           },
