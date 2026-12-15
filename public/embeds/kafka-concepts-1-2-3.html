@@ -1,0 +1,909 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kafka Core Concepts 1, 2 &amp; 3 — Interactive Walkthrough</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: #cbd5e1;
+      --card-border: #e2e8f0;
+      --fg: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --secondary: #f1f5f9;
+      --secondary-fg: #0f172a;
+      --code-fg: #0f172a;
+      --success: #16a34a;
+      --warning: #d97706;
+      --error: #dc2626;
+      --chart-1: #2563eb;
+      --chart-2: #7c3aed;
+      --chart-3: #0891b2;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0b1120;
+        --card: #111827;
+        --border: #334155;
+        --card-border: #1e293b;
+        --fg: #f1f5f9;
+        --muted: #94a3b8;
+        --primary: #60a5fa;
+        --primary-fg: #0f172a;
+        --secondary: #1e293b;
+        --secondary-fg: #f1f5f9;
+        --code-fg: #e2e8f0;
+        --success: #4ade80;
+        --warning: #fbbf24;
+        --error: #f87171;
+        --chart-1: #60a5fa;
+        --chart-2: #a78bfa;
+        --chart-3: #22d3ee;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #334155;
+      --card-border: #1e293b;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #60a5fa;
+      --primary-fg: #0f172a;
+      --secondary: #1e293b;
+      --secondary-fg: #f1f5f9;
+      --code-fg: #e2e8f0;
+      --success: #4ade80;
+      --warning: #fbbf24;
+      --error: #f87171;
+      --chart-1: #60a5fa;
+      --chart-2: #a78bfa;
+      --chart-3: #22d3ee;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .container { max-width: 900px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+    .header-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    h1 { margin: 0 0 4px 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+    h2 { margin: 0 0 2px 0; font-size: 16px; font-weight: 600; }
+    p { margin: 0; }
+    .muted { color: var(--muted); }
+    .text-xs { font-size: 12px; }
+    .text-sm { font-size: 14px; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .font-semibold { font-weight: 600; }
+    .uppercase-label { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    code.inline-code { padding: 2px 6px; border-radius: 4px; background: var(--secondary); color: var(--code-fg); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; }
+
+    button {
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      border-radius: 8px;
+      padding: 6px 12px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      cursor: pointer;
+      transition: opacity 0.15s ease, border-color 0.15s ease;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.btn-primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    button.btn-secondary { background: var(--secondary); color: var(--secondary-fg); border-color: var(--border); }
+    button.btn-ghost { background: transparent; color: var(--muted); border-color: var(--border); }
+
+    .tabs { display: flex; gap: 8px; overflow-x: auto; white-space: nowrap; border-bottom: 1px solid var(--border); padding-bottom: 0; }
+    .tab-btn {
+      padding: 8px 14px;
+      border-radius: 8px 8px 0 0;
+      border: 1px solid transparent;
+      border-bottom: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 500;
+    }
+    .tab-btn.active {
+      background: var(--card);
+      border-color: var(--border);
+      color: var(--primary);
+      margin-bottom: -1px;
+      padding-bottom: 9px;
+    }
+
+    .hidden { display: none !important; }
+    .stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+    .stack-sm { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .subcard { background: var(--bg); border: 1px solid var(--card-border); border-radius: 8px; padding: 12px; }
+    .row-wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .btn-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr; gap: 10px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    .grid-pods { display: grid; grid-template-columns: 1fr; gap: 8px; }
+    @media (min-width: 640px) {
+      .grid-2 { grid-template-columns: repeat(2, 1fr); }
+      .grid-3 { grid-template-columns: repeat(3, 1fr); }
+      .grid-4 { grid-template-columns: repeat(4, 1fr); }
+      .grid-pods { grid-template-columns: repeat(3, 1fr); }
+      .grid-pods.two-col { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (min-width: 900px) {
+      .grid-pods.five-col { grid-template-columns: repeat(5, 1fr); }
+    }
+
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; background: var(--secondary); color: var(--muted); }
+    .pill-primary { color: var(--primary); }
+    .pill-warning { color: var(--warning); font-weight: 600; }
+    .pill-error { color: var(--error); font-weight: 600; }
+    .pill-success { color: var(--success); }
+
+    .strip { display: flex; align-items: stretch; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+    .msg-chip { padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .msg-chip.sent { background: var(--secondary); color: var(--muted); opacity: 0.6; }
+    .msg-chip.next { background: var(--bg); border-color: var(--primary); color: var(--fg); font-weight: 600; }
+    .msg-chip.later { background: var(--bg); color: var(--muted); }
+
+    .record-box { flex-shrink: 0; min-width: 136px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); padding: 8px 10px; }
+    .record-box.just-added { box-shadow: 0 0 0 2px var(--primary); }
+    .c1-border { border-color: var(--chart-1); }
+    .c1-text { color: var(--chart-1); }
+    .c2-border { border-color: var(--chart-2); }
+    .c2-text { color: var(--chart-2); }
+    .c3-border { border-color: var(--chart-3); }
+    .c3-text { color: var(--chart-3); }
+
+    .callout { border-radius: 8px; border: 1px solid var(--border); background: var(--bg); padding: 12px; font-size: 12px; line-height: 1.55; }
+    .border-error { border-color: var(--error) !important; }
+    .border-warning { border-color: var(--warning) !important; }
+    .border-success { border-color: var(--success) !important; }
+    .border-primary { border-color: var(--primary) !important; }
+    .text-error { color: var(--error); }
+    .text-success { color: var(--success); }
+    .text-primary { color: var(--primary); }
+
+    .offset-cell { flex: 1; text-align: center; padding: 3px 0; border-radius: 4px; background: var(--bg); border: 1px solid var(--border); }
+    .log-cell { flex: 1; min-width: 112px; border-radius: 6px; border: 1px solid var(--border); background: var(--card); padding: 8px; }
+    .committed-tag { padding: 1px 6px; border-radius: 4px; background: var(--primary); color: var(--primary-fg); font-size: 12px; }
+    .step-btn { text-align: left; padding: 8px 10px; }
+    .step-btn.active { border-color: var(--primary); background: var(--secondary); color: var(--fg); font-weight: 600; }
+    .step-btn:not(.active) { color: var(--muted); }
+    input[type="range"] { width: 100%; accent-color: var(--primary); cursor: pointer; }
+    input[type="checkbox"] { accent-color: var(--primary); cursor: pointer; margin-top: 2px; }
+    label.checkbox-row { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <!-- Header -->
+    <header class="header-row">
+      <div>
+        <h1>Kafka From Scratch: Logs, Partitions, Consumer Groups &amp; Offsets</h1>
+        <p class="text-xs muted">
+          Interactive walkthrough of concepts 1, 2, and 3 using one concrete <code class="inline-code">orders</code> topic example.
+        </p>
+      </div>
+      <button type="button" id="theme-toggle-btn" onclick="toggleTheme()" class="btn-secondary">
+        Theme: Auto
+      </button>
+    </header>
+
+    <!-- Tab Bar -->
+    <nav class="tabs" aria-label="Concepts">
+      <button id="tab-btn-1" type="button" onclick="switchTab(1)" class="tab-btn active">
+        1. Log, Partitions &amp; Keys
+      </button>
+      <button id="tab-btn-2" type="button" onclick="switchTab(2)" class="tab-btn">
+        2. Consumer Groups &amp; Scaling
+      </button>
+      <button id="tab-btn-3" type="button" onclick="switchTab(3)" class="tab-btn">
+        3. Offsets &amp; kill -9 Crashes
+      </button>
+    </nav>
+
+    <!-- ==================== TAB 1 ==================== -->
+    <section id="tab-panel-1" class="stack">
+      <div class="card stack-sm">
+        <div class="uppercase-label">Mental Model Shift</div>
+        <div class="grid-2">
+          <div class="subcard stack-sm">
+            <div class="row-wrap">
+              <span class="font-semibold text-sm">Traditional Queue</span>
+              <span class="pill">Pop &amp; Delete</span>
+            </div>
+            <div class="strip font-mono text-xs" style="align-items:center;">
+              <span class="msg-chip" style="border-style:dashed; color:var(--muted); text-decoration:line-through;">msg 0 (deleted)</span>
+              <span class="msg-chip" style="background:var(--card);">msg 1</span>
+              <span class="msg-chip" style="background:var(--card);">msg 2</span>
+              <span class="muted">-&gt; Worker</span>
+            </div>
+            <p class="text-xs muted">
+              Once a worker acknowledges a message, it is gone. A second service cannot read old events.
+            </p>
+          </div>
+
+          <div class="subcard stack-sm">
+            <div class="row-wrap">
+              <span class="font-semibold text-sm">Kafka Append-Only Log</span>
+              <span class="pill pill-primary">Immutable + Cursors</span>
+            </div>
+            <div class="strip font-mono text-xs" style="align-items:center;">
+              <span class="msg-chip" style="background:var(--card);">0</span>
+              <span class="msg-chip" style="background:var(--card);">1</span>
+              <span class="msg-chip" style="background:var(--card);">2</span>
+              <span class="msg-chip" style="background:var(--card);">3</span>
+              <span class="c1-text">Shipping@3</span>
+              <span class="c2-text">Fraud@1</span>
+            </div>
+            <p class="text-xs muted">
+              Records stay on disk until retention expires. Each consumer group keeps its own read pointer.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card stack">
+        <div class="row-wrap">
+          <div>
+            <h2>Topic <code class="inline-code">orders</code> (3 Partitions)</h2>
+            <p class="text-xs muted">Pick a key strategy, then append the 6 incoming events to see where each lands.</p>
+          </div>
+          <div class="btn-group">
+            <button type="button" onclick="sendNextEvent()" id="btn-send-next" class="btn-primary">Send Next Event</button>
+            <button type="button" onclick="sendAllEvents()" id="btn-send-all" class="btn-secondary">Send All 6</button>
+            <button type="button" onclick="resetTab1()" class="btn-ghost">Reset</button>
+          </div>
+        </div>
+
+        <div class="btn-group" role="group" aria-label="Partition key strategy">
+          <button type="button" id="mode-btn-none" onclick="setKeyMode('none')">No Key (Round-Robin)</button>
+          <button type="button" id="mode-btn-order" onclick="setKeyMode('orderId')">Key = orderId</button>
+          <button type="button" id="mode-btn-customer" onclick="setKeyMode('customerId')">Key = customerId (Hot Partition)</button>
+        </div>
+
+        <div class="stack-sm">
+          <div class="text-xs font-semibold muted">Incoming Producer Events (6 total)</div>
+          <div id="t1-queue" class="btn-group"></div>
+        </div>
+
+        <div id="t1-partitions" class="stack-sm"></div>
+        <div id="t1-callout" class="callout"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2 ==================== -->
+    <section id="tab-panel-2" class="stack hidden">
+      <div class="card stack">
+        <div style="border-bottom: 1px solid var(--card-border); padding-bottom: 12px;">
+          <h2>Partition Ownership &amp; Consumer Group Scaling</h2>
+          <p class="text-xs muted">Golden rule: inside one consumer group, each partition belongs to at most one consumer pod.</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="subcard stack-sm">
+            <div class="row-wrap text-xs">
+              <span class="font-semibold">Group <code class="inline-code">shipping</code> pods</span>
+              <span id="t2-pod-count-label" class="font-mono font-semibold text-primary">3 pods</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span class="text-xs muted">1</span>
+              <input id="t2-pod-slider" type="range" min="1" max="5" value="3" oninput="setPodCount(this.value)" />
+              <span class="text-xs muted">5</span>
+            </div>
+            <div class="btn-group">
+              <button type="button" onclick="setPodCount(1)" class="t2-quick" data-n="1">1</button>
+              <button type="button" onclick="setPodCount(2)" class="t2-quick" data-n="2">2</button>
+              <button type="button" onclick="setPodCount(3)" class="t2-quick" data-n="3">3</button>
+              <button type="button" onclick="setPodCount(4)" class="t2-quick" data-n="4">4</button>
+              <button type="button" onclick="setPodCount(5)" class="t2-quick" data-n="5">5</button>
+            </div>
+          </div>
+
+          <div class="subcard stack-sm" style="justify-content:space-between;">
+            <div class="text-xs font-semibold">Second Service (Pub/Sub across groups)</div>
+            <label class="checkbox-row">
+              <input id="t2-fraud-toggle" type="checkbox" checked onchange="renderTab2()" />
+              <span>
+                Add independent <code class="inline-code">fraud-detection</code> group (2 pods) reading the same <code class="inline-code">orders</code> topic
+              </span>
+            </label>
+            <div class="text-xs muted">
+              Separate <code class="inline-code">group.id</code> = separate offset pointers, zero message stealing.
+            </div>
+          </div>
+        </div>
+
+        <div class="subcard stack-sm">
+          <div class="text-xs font-semibold muted">Topic: orders (3 Partitions, offsets 0..4 stored)</div>
+          <div id="t2-topic-view" class="grid-3"></div>
+        </div>
+
+        <div id="t2-groups-view" class="stack-sm"></div>
+        <div id="t2-callout" class="callout"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3 ==================== -->
+    <section id="tab-panel-3" class="stack hidden">
+      <div class="card stack">
+        <div class="row-wrap">
+          <div>
+            <h2>Offsets, Commits &amp; <code class="inline-code">kill -9</code> Crashes</h2>
+            <p class="text-xs muted">
+              Step through what happens when a worker crashes right around offset 100 (<code class="inline-code">Charge $50</code>).
+            </p>
+          </div>
+          <div class="btn-group">
+            <button type="button" onclick="nextCrashStep()" id="t3-next-btn" class="btn-primary">Next Step</button>
+            <button type="button" onclick="resetTab3()" class="btn-ghost">Reset</button>
+          </div>
+        </div>
+
+        <div class="btn-group" role="group" aria-label="Commit ordering">
+          <button type="button" id="t3-mode-after" onclick="setCrashMode('after')">Process THEN Commit (At-Least-Once)</button>
+          <button type="button" id="t3-mode-before" onclick="setCrashMode('before')">Commit THEN Process (At-Most-Once)</button>
+        </div>
+
+        <div class="grid-4">
+          <button type="button" onclick="setCrashStep(1)" class="t3-step-btn step-btn" data-step="1"></button>
+          <button type="button" onclick="setCrashStep(2)" class="t3-step-btn step-btn" data-step="2"></button>
+          <button type="button" onclick="setCrashStep(3)" class="t3-step-btn step-btn" data-step="3"></button>
+          <button type="button" onclick="setCrashStep(4)" class="t3-step-btn step-btn" data-step="4"></button>
+        </div>
+
+        <div class="subcard stack-sm">
+          <div class="row-wrap text-xs">
+            <span class="font-semibold">Partition <code class="inline-code">orders-0</code></span>
+            <span id="t3-committed-badge" class="pill font-mono" style="color:var(--fg);"></span>
+          </div>
+          <div id="t3-log-strip" class="strip"></div>
+        </div>
+
+        <div class="grid-3">
+          <div id="t3-pod-a" class="subcard stack-sm text-xs"></div>
+          <div id="t3-pod-b" class="subcard stack-sm text-xs"></div>
+          <div id="t3-stripe" class="subcard stack-sm text-xs"></div>
+        </div>
+
+        <div id="t3-callout" class="callout"></div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    // -------------------- THEME TOGGLE --------------------
+    let themeMode = 'auto';
+    function toggleTheme() {
+      const root = document.documentElement;
+      if (themeMode === 'auto') {
+        const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        themeMode = prefersDark ? 'light' : 'dark';
+      } else if (themeMode === 'dark') {
+        themeMode = 'light';
+      } else {
+        themeMode = 'dark';
+      }
+      root.setAttribute('data-theme', themeMode);
+      document.getElementById('theme-toggle-btn').textContent = 'Theme: ' + (themeMode === 'dark' ? 'Dark' : 'Light');
+    }
+
+    // -------------------- TAB SWITCHING --------------------
+    function switchTab(n) {
+      for (let i = 1; i <= 3; i++) {
+        const panel = document.getElementById('tab-panel-' + i);
+        const btn = document.getElementById('tab-btn-' + i);
+        if (i === n) {
+          panel.classList.remove('hidden');
+          btn.classList.add('active');
+        } else {
+          panel.classList.add('hidden');
+          btn.classList.remove('active');
+        }
+      }
+    }
+
+    // -------------------- TAB 1: LOG, PARTITIONS & KEYS --------------------
+    const EVENTS = [
+      { id: 1, orderId: 'ORD-101', customerId: 'ACME', action: 'Created' },
+      { id: 2, orderId: 'ORD-101', customerId: 'ACME', action: 'Paid' },
+      { id: 3, orderId: 'ORD-102', customerId: 'ACME', action: 'Created' },
+      { id: 4, orderId: 'ORD-101', customerId: 'ACME', action: 'Cancelled' },
+      { id: 5, orderId: 'ORD-103', customerId: 'Bob',  action: 'Created' },
+      { id: 6, orderId: 'ORD-102', customerId: 'ACME', action: 'Paid' }
+    ];
+
+    const ORDER_COLORS = {
+      'ORD-101': { border: 'c1-border', text: 'c1-text' },
+      'ORD-102': { border: 'c2-border', text: 'c2-text' },
+      'ORD-103': { border: 'c3-border', text: 'c3-text' }
+    };
+
+    let t1Mode = 'none';
+    let t1SentCount = 0;
+
+    function routeEvent(ev, index, mode) {
+      if (mode === 'none') {
+        return { partition: index % 3, badge: 'round-robin #' + index + ' % 3 = P' + (index % 3) };
+      }
+      if (mode === 'orderId') {
+        const map = { 'ORD-101': 0, 'ORD-102': 1, 'ORD-103': 2 };
+        const p = map[ev.orderId];
+        return { partition: p, badge: 'hash(' + ev.orderId + ') % 3 = P' + p };
+      }
+      const map = { 'ACME': 0, 'Bob': 2 };
+      const p = map[ev.customerId];
+      return { partition: p, badge: 'hash(' + ev.customerId + ') % 3 = P' + p };
+    }
+
+    function setKeyMode(mode) {
+      t1Mode = mode;
+      t1SentCount = 0;
+      renderTab1();
+    }
+
+    function sendNextEvent() {
+      if (t1SentCount < EVENTS.length) {
+        t1SentCount++;
+        renderTab1();
+      }
+    }
+
+    function sendAllEvents() {
+      t1SentCount = EVENTS.length;
+      renderTab1();
+    }
+
+    function resetTab1() {
+      t1SentCount = 0;
+      renderTab1();
+    }
+
+    function renderTab1() {
+      const modes = [
+        { id: 'none', el: 'mode-btn-none' },
+        { id: 'orderId', el: 'mode-btn-order' },
+        { id: 'customerId', el: 'mode-btn-customer' }
+      ];
+      modes.forEach(m => {
+        document.getElementById(m.el).className = (m.id === t1Mode) ? 'btn-primary' : '';
+      });
+
+      document.getElementById('btn-send-next').disabled = t1SentCount >= EVENTS.length;
+      document.getElementById('btn-send-all').disabled = t1SentCount >= EVENTS.length;
+
+      const qEl = document.getElementById('t1-queue');
+      qEl.innerHTML = EVENTS.map((ev, idx) => {
+        const stateCls = idx < t1SentCount ? 'sent' : (idx === t1SentCount ? 'next' : 'later');
+        return `<span class="msg-chip ${stateCls}">${idx + 1}. ${ev.orderId} ${ev.action} <span style="opacity:0.75;">(${ev.customerId})</span></span>`;
+      }).join('');
+
+      const buckets = [[], [], []];
+      for (let i = 0; i < t1SentCount; i++) {
+        const ev = EVENTS[i];
+        const route = routeEvent(ev, i, t1Mode);
+        buckets[route.partition].push({
+          ev,
+          offset: buckets[route.partition].length,
+          badge: route.badge,
+          justAdded: i === t1SentCount - 1
+        });
+      }
+
+      document.getElementById('t1-partitions').innerHTML = buckets.map((items, pIdx) => {
+        const isHot = t1Mode === 'customerId' && pIdx === 0 && items.length >= 3;
+        const cells = items.length === 0
+          ? `<span class="text-xs muted" style="font-style:italic; padding:6px 8px;">empty</span>`
+          : items.map(item => {
+              const color = ORDER_COLORS[item.ev.orderId];
+              const addedCls = item.justAdded ? 'just-added' : '';
+              return `
+                <div class="record-box ${color.border} ${addedCls}">
+                  <div class="row-wrap text-xs font-mono">
+                    <span class="muted">offset ${item.offset}</span>
+                    <span class="font-semibold ${color.text}">${item.ev.orderId}</span>
+                  </div>
+                  <div class="text-xs font-semibold" style="margin-top:2px;">${item.ev.action}</div>
+                  <div class="text-xs muted" style="margin-top:2px;">cust=${item.ev.customerId}</div>
+                </div>
+              `;
+            }).join('');
+
+        return `
+          <div class="subcard stack-sm ${isHot ? 'border-warning' : ''}">
+            <div class="row-wrap text-xs">
+              <div class="btn-group">
+                <span class="font-mono font-semibold">orders-${pIdx} (P${pIdx})</span>
+                ${isHot ? '<span class="pill pill-warning">HOT PARTITION (skew)</span>' : ''}
+              </div>
+              <span class="muted font-mono">${items.length} record${items.length === 1 ? '' : 's'}</span>
+            </div>
+            <div class="strip">${cells}</div>
+          </div>
+        `;
+      }).join('');
+
+      const callout = document.getElementById('t1-callout');
+      if (t1SentCount === 0) {
+        callout.className = 'callout muted';
+        callout.innerHTML = 'Click <strong>Send Next Event</strong> or <strong>Send All 6</strong> to watch how the partition key decides ordering and load balance.';
+        return;
+      }
+
+      const lastEv = EVENTS[t1SentCount - 1];
+      const lastRoute = routeEvent(lastEv, t1SentCount - 1, t1Mode);
+
+      if (t1Mode === 'none') {
+        const hasSplit = t1SentCount >= 2;
+        callout.className = hasSplit ? 'callout border-error' : 'callout';
+        callout.innerHTML = `
+          <div><strong>Last routed:</strong> <code class="inline-code">${lastEv.orderId} ${lastEv.action}</code> -&gt; <code class="inline-code">${lastRoute.badge}</code></div>
+          <div class="muted" style="margin-top:4px;">${
+            hasSplit
+              ? 'Ordering hazard: <code class="inline-code">ORD-101 Created</code> landed in <strong>P0</strong>, while <code class="inline-code">ORD-101 Paid</code> landed in <strong>P1</strong>. Two different consumers read P0 and P1 concurrently, so <code class="inline-code">Paid</code> or <code class="inline-code">Cancelled</code> can be processed <em>before</em> <code class="inline-code">Created</code>!'
+              : 'Send the next event (<code class="inline-code">ORD-101 Paid</code>) to see it land on a different partition.'
+          }</div>
+        `;
+      } else if (t1Mode === 'orderId') {
+        callout.className = 'callout border-success';
+        callout.innerHTML = `
+          <div><strong>Last routed:</strong> <code class="inline-code">${lastEv.orderId} ${lastEv.action}</code> -&gt; <code class="inline-code">${lastRoute.badge}</code></div>
+          <div class="muted" style="margin-top:4px;">Every event for <code class="inline-code">ORD-101</code> (<code class="inline-code">Created</code> -&gt; <code class="inline-code">Paid</code> -&gt; <code class="inline-code">Cancelled</code>) lands sequentially in <strong>P0</strong>, while <code class="inline-code">ORD-102</code> and <code class="inline-code">ORD-103</code> spread across <strong>P1</strong> and <strong>P2</strong>. Ordering per order is preserved without creating a bottleneck.</div>
+        `;
+      } else {
+        callout.className = 'callout border-warning';
+        callout.innerHTML = `
+          <div><strong>Last routed:</strong> <code class="inline-code">${lastEv.orderId} ${lastEv.action}</code> -&gt; <code class="inline-code">${lastRoute.badge}</code></div>
+          <div class="muted" style="margin-top:4px;">Hot partition skew: because <code class="inline-code">ACME</code> generates 5 of the 6 events and all share key <code class="inline-code">ACME</code>, <strong>P0</strong> gets hammered while <strong>P1</strong> sits completely idle. Remember: only one consumer in a group can read P0, so scaling consumers cannot relieve a hot key!</div>
+        `;
+      }
+    }
+
+    // -------------------- TAB 2: CONSUMER GROUPS & SCALING --------------------
+    let t2PodCount = 3;
+
+    function setPodCount(n) {
+      t2PodCount = Number(n);
+      document.getElementById('t2-pod-slider').value = t2PodCount;
+      renderTab2();
+    }
+
+    function assignPartitions(numPartitions, numPods) {
+      const pods = [];
+      for (let i = 0; i < numPods; i++) pods.push([]);
+      for (let p = 0; p < numPartitions; p++) {
+        pods[p % numPods].push(p);
+      }
+      return pods;
+    }
+
+    function renderTab2() {
+      document.getElementById('t2-pod-count-label').textContent = t2PodCount + (t2PodCount === 1 ? ' pod' : ' pods');
+      document.querySelectorAll('.t2-quick').forEach(btn => {
+        const n = Number(btn.getAttribute('data-n'));
+        btn.className = (n === t2PodCount) ? 't2-quick btn-primary' : 't2-quick';
+      });
+
+      const showFraud = document.getElementById('t2-fraud-toggle').checked;
+      const shippingAssign = assignPartitions(3, t2PodCount);
+      const fraudAssign = assignPartitions(3, 2);
+
+      const partColors = [
+        { border: 'c1-border', text: 'c1-text' },
+        { border: 'c2-border', text: 'c2-text' },
+        { border: 'c3-border', text: 'c3-text' }
+      ];
+
+      document.getElementById('t2-topic-view').innerHTML = [0, 1, 2].map(p => `
+        <div class="subcard stack-sm ${partColors[p].border}" style="background:var(--card);">
+          <div class="row-wrap text-xs font-mono">
+            <span class="font-semibold ${partColors[p].text}">orders-${p} (P${p})</span>
+            <span class="muted">offsets 0..4</span>
+          </div>
+          <div style="display:flex; gap:4px;" class="font-mono text-xs">
+            ${[0,1,2,3,4].map(o => `<span class="offset-cell">${o}</span>`).join('')}
+          </div>
+        </div>
+      `).join('');
+
+      let groupsHtml = '';
+
+      const shippingCards = shippingAssign.map((parts, idx) => {
+        const isIdle = parts.length === 0;
+        const pills = isIdle
+          ? `<span class="pill pill-warning">IDLE (0 partitions)</span>`
+          : parts.map(p => `<span class="pill font-mono font-semibold ${partColors[p].border} ${partColors[p].text}" style="background:var(--card); border:1px solid;">Reads P${p}</span>`).join(' ');
+        return `
+          <div class="subcard stack-sm ${isIdle ? 'border-warning' : ''}">
+            <div class="row-wrap text-xs">
+              <span class="font-semibold font-mono">shipping-pod-${idx + 1}</span>
+              <span class="muted">${isIdle ? 'waiting' : 'active'}</span>
+            </div>
+            <div class="btn-group text-xs">${pills}</div>
+          </div>
+        `;
+      }).join('');
+
+      groupsHtml += `
+        <div class="card stack-sm" style="border-radius:10px; padding:12px;">
+          <div class="row-wrap text-xs">
+            <div>
+              <span class="font-semibold text-sm">Consumer Group: <code class="inline-code">shipping</code></span>
+              <span class="muted" style="margin-left:6px;">(queue behavior within group)</span>
+            </div>
+            <span class="pill font-mono" style="color:var(--fg);">Committed offsets: P0@4, P1@4, P2@4</span>
+          </div>
+          <div class="grid-pods five-col">${shippingCards}</div>
+        </div>
+      `;
+
+      if (showFraud) {
+        const fraudCards = fraudAssign.map((parts, idx) => {
+          const pills = parts.map(p => `<span class="pill font-mono font-semibold ${partColors[p].border} ${partColors[p].text}" style="background:var(--card); border:1px solid;">Reads P${p}</span>`).join(' ');
+          return `
+            <div class="subcard stack-sm">
+              <div class="row-wrap text-xs">
+                <span class="font-semibold font-mono">fraud-pod-${idx + 1}</span>
+                <span class="muted">active (slower reader)</span>
+              </div>
+              <div class="btn-group text-xs">${pills}</div>
+            </div>
+          `;
+        }).join('');
+
+        groupsHtml += `
+          <div class="card stack-sm" style="border-radius:10px; padding:12px;">
+            <div class="row-wrap text-xs">
+              <div>
+                <span class="font-semibold text-sm">Consumer Group: <code class="inline-code">fraud-detection</code></span>
+                <span class="muted" style="margin-left:6px;">(pub/sub across groups — gets its own full copy)</span>
+              </div>
+              <span class="pill font-mono" style="color:var(--fg);">Committed offsets: P0@1, P1@2, P2@1</span>
+            </div>
+            <div class="grid-pods two-col">${fraudCards}</div>
+          </div>
+        `;
+      }
+
+      document.getElementById('t2-groups-view').innerHTML = groupsHtml;
+
+      const activePods = Math.min(3, t2PodCount);
+      const idlePods = Math.max(0, t2PodCount - 3);
+      const callout = document.getElementById('t2-callout');
+      if (idlePods > 0) {
+        callout.className = 'callout border-warning';
+        callout.innerHTML = `
+          <div><strong>Ceiling hit:</strong> <code class="inline-code">shipping</code> has <strong>${t2PodCount} pods</strong>, but <code class="inline-code">orders</code> only has <strong>3 partitions</strong>.</div>
+          <div class="muted" style="margin-top:4px;">Active parallelism stays at <strong>3</strong>, and <strong>${idlePods} pod${idlePods === 1 ? ' sits' : 's sit'} completely idle</strong> as warm standby. To scale <code class="inline-code">shipping</code> past 3 pods, you must increase the partition count of <code class="inline-code">orders</code>.</div>
+        `;
+      } else {
+        callout.className = 'callout border-success';
+        callout.innerHTML = `
+          <div><strong>Active parallelism:</strong> <strong>${activePods} of 3 partitions</strong> running concurrently in <code class="inline-code">shipping</code> (0 idle pods).</div>
+          <div class="muted" style="margin-top:4px;">${
+            t2PodCount < 3
+              ? 'Each pod handles multiple partitions sequentially. Scaling up to 3 pods gives 1 partition per pod.'
+              : 'Max 1-to-1 ratio reached: each pod owns 1 partition.'
+          } ${showFraud ? 'Meanwhile, <code class="inline-code">fraud-detection</code> reads all 3 partitions independently at offset 1–2 without blocking or stealing from <code class="inline-code">shipping</code>.' : ''}</div>
+        `;
+      }
+    }
+
+    // -------------------- TAB 3: OFFSETS, COMMITS & CRASHES --------------------
+    let t3Mode = 'after';
+    let t3Step = 1;
+
+    const CRASH_SCENARIOS = {
+      after: {
+        steps: [
+          {
+            short: '1. Poll offset 100',
+            committed: 99,
+            podA: { state: 'ALIVE', detail: 'Polled offset 100 (Charge $50). Preparing Stripe API call.' },
+            podB: { state: 'STANDBY', detail: 'In group; currently owns other partitions.' },
+            charges: 0,
+            tone: '',
+            note: 'Pod A reads offset 100 from Kafka. Committed offset in Kafka is still <strong>99</strong>.'
+          },
+          {
+            short: '2. Charge Stripe $50',
+            committed: 99,
+            podA: { state: 'ALIVE', detail: 'Stripe returned 200 OK ($50 charged). About to call commit(100)...' },
+            podB: { state: 'STANDBY', detail: 'Waiting in consumer group.' },
+            charges: 1,
+            tone: '',
+            note: 'Stripe executed the $50 charge (<strong>charges = 1</strong>). Notice Pod A has <em>not</em> committed offset 100 to Kafka yet.'
+          },
+          {
+            short: '3. kill -9 Pod A',
+            committed: 99,
+            podA: { state: 'DEAD (kill -9)', detail: 'Process killed before commit(100) could reach the broker!' },
+            podB: { state: 'REBALANCING', detail: 'Group coordinator detected missed heartbeat; assigning orders-0 to Pod B.' },
+            charges: 1,
+            tone: 'border-warning',
+            note: '<strong>Crash!</strong> Pod A dies after charging Stripe, so Kafka never receives <code class="inline-code">commit(100)</code>. Kafka still thinks offset <strong>99</strong> is the last completed record.'
+          },
+          {
+            short: '4. Pod B resumes',
+            committed: 100,
+            podA: { state: 'DEAD', detail: 'Out of service.' },
+            podB: { state: 'ALIVE (orders-0)', detail: 'Fetched last committed offset (99) -&gt; re-read offset 100 -&gt; called Stripe again -&gt; committed 100!' },
+            charges: 2,
+            tone: 'border-error',
+            note: '<strong>At-Least-Once Result:</strong> Zero messages lost, but offset 100 ran twice -&gt; <strong>2 charges ($100)</strong> unless Stripe deduplicates using an <strong>Idempotency-Key</strong> (like <code class="inline-code">orders-0:100</code>).'
+          }
+        ]
+      },
+      before: {
+        steps: [
+          {
+            short: '1. Poll offset 100',
+            committed: 99,
+            podA: { state: 'ALIVE', detail: 'Polled offset 100 (Charge $50). About to commit early.' },
+            podB: { state: 'STANDBY', detail: 'In group; currently owns other partitions.' },
+            charges: 0,
+            tone: '',
+            note: 'Pod A reads offset 100 from Kafka. Committed offset in Kafka is still <strong>99</strong>.'
+          },
+          {
+            short: '2. Commit 100 early',
+            committed: 100,
+            podA: { state: 'ALIVE', detail: 'Sent commit(100) to Kafka first. Now about to call Stripe...' },
+            podB: { state: 'STANDBY', detail: 'Waiting in consumer group.' },
+            charges: 0,
+            tone: '',
+            note: 'Kafka updates committed offset to <strong>100</strong>, even though Stripe has <strong>not</strong> been called yet (<strong>charges = 0</strong>).'
+          },
+          {
+            short: '3. kill -9 Pod A',
+            committed: 100,
+            podA: { state: 'DEAD (kill -9)', detail: 'Process killed before calling Stripe!' },
+            podB: { state: 'REBALANCING', detail: 'Group coordinator detected missed heartbeat; assigning orders-0 to Pod B.' },
+            charges: 0,
+            tone: 'border-warning',
+            note: '<strong>Crash!</strong> Pod A dies before calling Stripe. Kafka already has committed offset = <strong>100</strong>.'
+          },
+          {
+            short: '4. Pod B skips 100',
+            committed: 100,
+            podA: { state: 'DEAD', detail: 'Out of service.' },
+            podB: { state: 'ALIVE (orders-0)', detail: 'Fetched committed offset (100) -&gt; starts at offset 101. Offset 100 is never read again!' },
+            charges: 0,
+            tone: 'border-error',
+            note: '<strong>At-Most-Once Result:</strong> Never double-charges, but offset 100 is <strong>silently lost forever</strong> (<strong>0 charges</strong>, customer gets item for free or order stalls).'
+          }
+        ]
+      }
+    };
+
+    function setCrashMode(mode) {
+      t3Mode = mode;
+      t3Step = 1;
+      renderTab3();
+    }
+
+    function setCrashStep(step) {
+      t3Step = step;
+      renderTab3();
+    }
+
+    function nextCrashStep() {
+      t3Step = (t3Step < 4) ? t3Step + 1 : 1;
+      renderTab3();
+    }
+
+    function resetTab3() {
+      t3Step = 1;
+      renderTab3();
+    }
+
+    function renderTab3() {
+      document.getElementById('t3-mode-after').className = (t3Mode === 'after') ? 'btn-primary' : '';
+      document.getElementById('t3-mode-before').className = (t3Mode === 'before') ? 'btn-primary' : '';
+
+      const scenario = CRASH_SCENARIOS[t3Mode];
+      const cur = scenario.steps[t3Step - 1];
+
+      document.getElementById('t3-next-btn').textContent = t3Step < 4 ? 'Next Step' : 'Restart Steps';
+
+      document.querySelectorAll('.t3-step-btn').forEach(btn => {
+        const s = Number(btn.getAttribute('data-step'));
+        btn.textContent = scenario.steps[s - 1].short;
+        btn.className = (s === t3Step) ? 't3-step-btn step-btn active' : 't3-step-btn step-btn';
+      });
+
+      document.getElementById('t3-committed-badge').textContent = 'Kafka committed offset = ' + cur.committed;
+
+      const cells = [
+        { off: 98, label: 'Done' },
+        { off: 99, label: 'Done' },
+        { off: 100, label: 'Charge $50' },
+        { off: 101, label: 'Next event' },
+        { off: 102, label: 'Later event' }
+      ];
+
+      document.getElementById('t3-log-strip').innerHTML = cells.map(c => {
+        const isCommittedMark = c.off === cur.committed;
+        const isTarget = c.off === 100;
+        return `
+          <div class="log-cell ${isTarget ? 'border-primary' : ''}">
+            <div class="row-wrap text-xs font-mono">
+              <span class="font-semibold">offset ${c.off}</span>
+              ${isCommittedMark ? '<span class="committed-tag">COMMITTED</span>' : ''}
+            </div>
+            <div class="text-xs ${isTarget ? 'font-semibold' : 'muted'}" style="margin-top:4px;">${c.label}</div>
+          </div>
+        `;
+      }).join('');
+
+      const podADead = cur.podA.state.startsWith('DEAD');
+      document.getElementById('t3-pod-a').className = `subcard stack-sm text-xs ${podADead ? 'border-error' : ''}`;
+      document.getElementById('t3-pod-a').innerHTML = `
+        <div class="row-wrap">
+          <span class="font-semibold font-mono">Pod A</span>
+          <span class="pill font-mono ${podADead ? 'pill-error' : 'pill-success'}">${cur.podA.state}</span>
+        </div>
+        <p class="muted">${cur.podA.detail}</p>
+      `;
+
+      const podBActive = cur.podB.state.startsWith('ALIVE');
+      document.getElementById('t3-pod-b').className = `subcard stack-sm text-xs ${podBActive ? 'border-primary' : ''}`;
+      document.getElementById('t3-pod-b').innerHTML = `
+        <div class="row-wrap">
+          <span class="font-semibold font-mono">Pod B</span>
+          <span class="pill font-mono" style="color:var(--fg);">${cur.podB.state}</span>
+        </div>
+        <p class="muted">${cur.podB.detail}</p>
+      `;
+
+      let stripeBorder = '';
+      let stripeText = '';
+      if (cur.charges === 2 || (t3Step === 4 && cur.charges === 0)) {
+        stripeBorder = 'border-error';
+        stripeText = 'text-error';
+      } else if (cur.charges === 1) {
+        stripeBorder = 'border-success';
+        stripeText = 'text-success';
+      }
+      document.getElementById('t3-stripe').className = `subcard stack-sm text-xs ${stripeBorder}`;
+      document.getElementById('t3-stripe').innerHTML = `
+        <div class="row-wrap">
+          <span class="font-semibold">Stripe Ledger (External)</span>
+          <span class="font-mono font-semibold ${stripeText}">${cur.charges} charge${cur.charges === 1 ? '' : 's'}</span>
+        </div>
+        <p class="muted">
+          ${cur.charges === 0 ? 'No $50 charge recorded yet.' : cur.charges === 1 ? 'One $50 charge recorded for order.' : 'TWO $50 charges recorded ($100 total)!'}
+        </p>
+      `;
+
+      const callout = document.getElementById('t3-callout');
+      callout.className = `callout ${cur.tone}`;
+      callout.innerHTML = cur.note;
+    }
+
+    switchTab(1);
+    renderTab1();
+    renderTab2();
+    renderTab3();
+  </script>
+</body>
+</html>

@@ -1,0 +1,119 @@
+---
+title: 'Mini-Kafka'
+description: >-
+  How Kafka actually works under the hood: append-only logs, partitions,
+  consumer groups, offset commits, disk segments, and multi-broker replication,
+  with an interactive walkthrough.
+pubDatetime: 2026-12-14T09:00:00.000Z
+tags:
+  - kafka
+  - distributed-systems
+  - messaging
+featured: true
+draft: true
+---
+
+Kafka is everywhere. It is a message queue, it supports pub sub architecture, it is extremely useful in distributed systems where there are multiple systems talking with each other.
+
+At first glance, it looks like a faster RabbitMQ or a database table with a queue column. Once you look a little closer at why teams reach for it, though, almost every design choice in Kafka traces back to one shift in how messages are stored and read.
+
+## A log, not a queue
+
+In a traditional message queue, a producer puts a message in, the broker tracks which worker received it, and once that worker acknowledges the work, the broker deletes the message. That model works well when a job only needs to be handled once by one pool of workers, and then forgotten.
+
+Kafka throws that model away and uses an append-only log instead. Producers only ever append new records to the end of the log, never updating or deleting existing ones. Every record gets a permanent, sequential integer ID called an offset (`0`, `1`, `2`, `3`, and so on), and consumers read by asking the broker for records starting at a specific offset.
+
+Crucially, reading does not delete anything. Records stay on disk until a retention policy expires old data, such as deleting segments older than seven days or beyond a size cap. That single change buys three properties at once. Multiple independent services—say shipping, fraud detection, and analytics—can read the exact same stream at completely different speeds without stepping on each other. If a bug ships in an analytics consumer, you fix the code, reset its offset back to yesterday morning, and replay the stream. And the broker itself becomes dramatically simpler because it no longer tracks per-message delivery states (`PENDING`, `IN_FLIGHT`, `ACKED`) for millions of records; it mostly appends bytes and serves byte ranges.
+
+## Topics, partitions, keys, and hot partitions
+
+A topic is a named stream of events, such as `orders`. If `orders` were literally a single log file on one machine, write throughput would hit the ceiling of one disk and one network card, and only one reader at a time could process events sequentially.
+
+So Kafka splits a topic into partitions—for instance `orders-0`, `orders-1`, and `orders-2`. Each partition is its own independent append-only log with its own offset sequence starting at `0`, and different partitions can live on different broker machines. Kafka guarantees strict arrival order only within a single partition, never across partitions.
+
+How a producer chooses a partition for each record decides both ordering and load balance. Imagine a producer sending six order events in sequence: `ORD-101 Created` (`ACME`), `ORD-101 Paid` (`ACME`), `ORD-102 Created` (`ACME`), `ORD-101 Cancelled` (`ACME`), `ORD-103 Created` (`Bob`), and `ORD-102 Paid` (`ACME`).
+
+If the producer sends those events with no key, modern Kafka producers fill one batch per partition before switching (sticky partitioning), and across batches—or in simpler round-robin routing—those events still scatter across partitions. In round-robin, `ORD-101 Created` lands in partition 0, `ORD-101 Paid` lands in partition 1, `ORD-102 Created` lands in partition 2, and `ORD-101 Cancelled` lands back in partition 0. Because different consumer instances read partition 0 and partition 1 concurrently, `ORD-101 Paid` can easily be processed before `ORD-101 Created`.
+
+Keying every event on `orderId` fixes that. The producer hashes the key (`hash(key) % numPartitions`) so every event for `ORD-101` lands in partition 0 in exact arrival order, while `ORD-102` goes to partition 1 and `ORD-103` goes to partition 2. Even though hash collisions map millions of orders onto a handful of partitions, high-cardinality unique order IDs spread traffic evenly because no single order generates half of all events.
+
+Choosing `customerId` as the key shows the opposite trap. If `ACME` is an enterprise customer generating five of those six events—or half of all traffic in production—hashing `customerId` pins every `ACME` event onto partition 0 while partition 1 sits idle. Because only one consumer in a group can read a given partition at a time, adding more consumer instances cannot relieve a hot key. The rule of thumb is to key on the finest granularity that still preserves the ordering your business logic actually needs.
+
+## Consumer groups, scaling limits, and pub/sub
+
+A consumer group is a logical application made up of one or more worker processes sharing the same `group.id`, such as three pods of `shipping` all configured with `group.id = "shipping"`.
+
+There is one rule that governs how Kafka scales inside a group: within a single consumer group, each partition is assigned to at most one consumer at a time.
+
+On our three-partition `orders` topic, one `shipping` pod reads all three partitions, and three `shipping` pods read one partition each for three-way parallelism. If traffic spikes and someone scales `shipping` from three pods to six pods, throughput does not double—it does not change at all. Splitting a single partition across two pods would break per-partition ordering and cause them to fight over offsets, so Kafka gives pods 1 through 3 one partition each and leaves pods 4, 5, and 6 completely idle as warm standbys. To scale active parallelism past three pods, you have to increase the topic's partition count first, keeping in mind that changing the partition count also changes `hash(key) % numPartitions` for future records.
+
+Meanwhile, if a new `fraud-detection` service also wants to inspect every order event, it simply subscribes to `orders` under its own `group.id = "fraud-detection"`. Kafka assigns all three partitions independently to `fraud-detection` and tracks its offsets separately from `shipping`. Within a group, Kafka acts like a load-balanced work queue; across groups, it acts like pub/sub where every service receives the full stream without stealing work from or blocking the others.
+
+## Offsets, commits, rebalancing, and crashes
+
+Because reading does not remove records from the log, each consumer group has to remember where it left off per partition, storing `(group.id, topic, partition) -> offset` inside Kafka's internal `__consumer_offsets` topic. Consumers send periodic heartbeats to a group coordinator on the broker, and must also return to `poll()` within `max.poll.interval.ms` so the coordinator catches a consumer thread that is still heartbeating yet stuck on a slow batch. When a consumer crashes, deploys, or times out, the coordinator triggers a rebalance and reassigns its partitions to the surviving consumers in the group, which resume from the last committed offset.
+
+The exact moment a consumer commits its offset relative to doing the work determines what happens when a process dies abruptly. Suppose `Pod A` reads offset `100` (`Charge $50`) on `orders-0` while the last committed offset in Kafka is `99`.
+
+If `Pod A` processes the work first and commits afterward, it calls Stripe and charges $50, then gets hit by `kill -9` before `commit(100)` reaches the broker. Kafka still believes `99` is the last completed offset. When the group rebalances and assigns `orders-0` to `Pod B`, `Pod B` starts from `100` and calls Stripe a second time. Nothing is lost, and duplicates are possible—this is at-least-once delivery, which is why downstream handlers still need an idempotency key.
+
+If `Pod A` tries to avoid duplicates by committing offset `100` before calling Stripe, and `kill -9` hits right after the commit, Kafka already records `100` as done. When `Pod B` takes over, it skips straight to `101`, and offset `100` is silently lost forever—at-most-once delivery. (One real-world detail to keep in mind when reading `__consumer_offsets`: Apache Kafka itself stores the next offset to fetch rather than the last finished one, so after finishing offset `99` it commits `100`; the diagram below tracks the last completed offset directly so the `99` to `100` boundary is easier to follow.)
+
+## Interactive walkthrough
+
+Before moving down to how Kafka writes bytes to disk and replicates across brokers, you can step through all three concepts above in the interactive diagram below. Tab 1 lets you append six order events with no key, `orderId`, or a hot `customerId` to watch ordering and skew appear live. Tab 2 lets you scale `shipping` from one to five pods over three partitions and toggle the independent `fraud-detection` group. Tab 3 lets you step through the `kill -9` crash at offset `100` under both commit orderings.
+
+<InteractiveEmbed
+  src="/embeds/kafka-concepts-1-2-3.html"
+  title="Kafka core concepts: logs, partitions, consumer groups, and crash recovery"
+  height={680}
+/>
+
+## How Kafka stores bytes on disk and why it is fast
+
+On disk, a partition is not one endless file. If `orders-0` were a single 200 GB file, deleting the oldest 10 GB when retention expires would mean rewriting the remaining 190 GB. Instead, Kafka splits each partition directory into bounded-size segment files—rolled whenever a file hits a size limit such as 1 GB or an age threshold—named after the first offset in that file, such as `00000000000000000000.log` and `00000000000000001000.log`. Only the newest segment is active for appends; older segments are immutable, so retention deletes expired files in O(1) time.
+
+Because messages have variable lengths, you cannot multiply an offset by a fixed record size to find its byte position. Alongside each `.log` file, Kafka maintains a companion `.index` file holding fixed-size pairs of `(relativeOffset, bytePosition)`. Crucially, that index is sparse—written roughly once every 4 KB of log data rather than for every individual record. Indexing every single message across a billion small events would create gigabytes of index data that fall out of RAM, whereas a sparse index stays tiny enough to stay memory-mapped. To find offset `1543`, the broker picks the segment whose base offset is at most `1543`, binary-searches its small `.index` file in memory to land at a nearby offset like `1520`, and linearly scans a few kilobytes of the `.log` file—roughly a single OS page—to reach `1543`.
+
+The record framing itself explains why Kafka stores raw opaque `byte[]` payloads inside length-prefixed binary records rather than newline-delimited JSON or CSV. Writes between an application and a physical SSD are neither character-by-character nor guaranteed to be all-or-nothing: buffered writers can split a record at an 8 KB flush boundary, the kernel flushes dirty data in 4 KB pages (so a 300-byte record straddling byte `4096` spans two pages), and drives write in 512-byte or 4 KB sectors that can tear on power loss or suffer silent bit flips. In CSV, `100,ORD-99,5000` torn to `100,ORD-99,5` still parses as valid CSV with the wrong amount, and a bit flip in JSON can still leave valid JSON. Packing records with explicit byte lengths and a 32-bit CRC checksum—either per record or, in modern Kafka's `RecordBatch` format, one `CRC32-C` covering an entire batch of records—makes torn tails and bit corruptions deterministically detectable on startup recovery, and keeps arbitrary binary bytes or newline characters safe inside payloads.
+
+That raw binary layout also unlocks Kafka's throughput in three ways. Appending batches sequentially at the end of a file avoids random disk seeks, B-tree page splits, row locks, and dead-row garbage collection. Rather than caching gigabytes of messages as Java objects on the JVM heap—which invites heavy garbage collection pauses, wastes memory on object headers, and wipes the cache whenever the JVM restarts—Kafka writes straight to files and lets the Linux kernel page cache keep recent segments warm in RAM, so caught-up consumers read from kernel memory even across broker restarts. And because the broker never parses or transforms the raw `byte[]` payloads, it can use zero-copy (`sendfile` / `FileChannel.transferTo`) to have the kernel stream bytes straight from the page cache to the TCP socket instead of copying them four times through JVM user space—though if the broker itself terminates TLS encryption, bytes must pass through user space to be encrypted, bypassing zero-copy.
+
+Writing to the OS page cache returns in microseconds without calling `fsync` on every message, because calling `fsync` on every individual record stalls the writer on physical disk commits and collapses throughput. That raises the obvious durability question: if a machine loses power before the OS flushes dirty page-cache pages, how does Kafka keep acknowledged data safe?
+
+## Multiple brokers, leadership, replication, and `acks`
+
+The answer is replication across multiple brokers. A common misconception when hearing "1 Leader and 2 Followers" is that Broker 1 does all the work while Brokers 2 and 3 sit around as idle backups. In reality, leadership is assigned per partition, not per broker:
+
+```mermaid
+flowchart LR
+    subgraph B1["Broker 1"]
+        B1P0["P0 Leader"]
+        B1P1["P1 Follower"]
+        B1P2["P2 Follower"]
+    end
+    subgraph B2["Broker 2"]
+        B2P0["P0 Follower"]
+        B2P1["P1 Leader"]
+        B2P2["P2 Follower"]
+    end
+    subgraph B3["Broker 3"]
+        B3P0["P0 Follower"]
+        B3P1["P1 Follower"]
+        B3P2["P2 Leader"]
+    end
+```
+
+Every broker actively serves live traffic as the leader for a third of the partitions while following the rest. Running three brokers gives three times the disks, network bandwidth, and OS page-cache RAM, keeps data durable across separate machines and power supplies without slow per-write `fsync` calls, and provides automatic failover if a broker crashes. In newer versions of Kafka, Follower Fetching even lets consumers read from a follower in the same Availability Zone to avoid cross-AZ network transfer costs, while writes still go to the partition leader.
+
+Followers pull new records from the leader continuously in the background, much like consumers. The leader tracks the In-Sync Replicas (ISR)—the set of replicas currently caught up within `replica.lag.time.max.ms`—and drops any follower that stalls or dies. The highest offset written by every replica currently in the ISR is called the High Watermark. Consumers are never allowed to read past the High Watermark, because if a leader accepted offset `50` locally, served it to a consumer, and permanently died before any follower copied it, the new leader would never have offset `50`. Note that when all three replicas are healthy in the ISR, consumers wait for all three to copy offset `50` before the High Watermark advances; only if a follower is dropped from the ISR does it advance with the remaining two.
+
+Producers choose their durability tradeoff per request with `acks`:
+
+- `acks=0` sends the batch and returns immediately without waiting for any broker response, offering the lowest latency and no guarantee against silent loss.
+- `acks=1` waits for the partition leader to write to its local page cache and reply OK; if that leader crashes before followers fetch the record, the acknowledged write is lost.
+- `acks=all`, paired with `min.insync.replicas=2` and a replication factor of 3, makes the leader wait until all replicas in the ISR have appended the record before acknowledging it. One broker can die and the cluster keeps accepting durable writes with zero loss; if two of the three brokers go down, only one replica remains in the ISR (below `min.insync.replicas`), so Kafka rejects new writes with `NotEnoughReplicasException` rather than silently accepting un-replicated data.
+
+Historically, Kafka relied on ZooKeeper to track cluster metadata, partition leaders, and ISR membership; modern Kafka replaces ZooKeeper with KRaft, a Raft-based metadata quorum run by Kafka controller nodes (either co-located with brokers in small clusters or on dedicated controller nodes in larger deployments).
+
+With the mental model, disk layout, and replication tradeoffs clear, the next step is building a working commit log from scratch and measuring these behaviors directly.
